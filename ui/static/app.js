@@ -2098,16 +2098,21 @@
 
     try {
       for (let step = 0; step <= MAX_TOOL_STEPS; step++) {
+        const reqBody = {
+          model: modelId,
+          stream: true,
+          max_tokens: Number(state.maxTokens) || 2048,
+          messages: loopMessages,
+        };
+        if (modelSupportsThinking(modelObj)) {
+          const lvl = getThinkingLevel(modelId);
+          reqBody.reasoning_effort = lvl === "Off" ? "none" : lvl.toLowerCase();
+        }
         const res = await fetch("/v1/chat/completions", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           signal: state.abortCtrl.signal,
-          body: JSON.stringify({
-            model: modelId,
-            stream: true,
-            max_tokens: Number(state.maxTokens) || 2048,
-            messages: loopMessages,
-          }),
+          body: JSON.stringify(reqBody),
         });
 
         if (!res.ok) {

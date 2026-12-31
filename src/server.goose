@@ -764,6 +764,36 @@ fn srv_start(eng: HonkEngine&, srv: OpenAIServerState&, port: i64, model_id: con
     return true;
 }
 
+// Parse optional `"reasoning_effort": "none"|"off"|"low"|"medium"|"high"` from JSON request body.
+// Returns 0=none, 1=low, 2=medium (default), 3=high.
+fn srv_parse_reasoning_effort(raw: const u8[:]) -> i64 {
+    let key = "\"reasoning_effort\"";
+    if raw.len < key.len + 4 { return 2; }
+    let lim = raw.len - key.len;
+    var i: i64 = 0;
+    while i < lim {
+        var ok = true;
+        for j in 0..key.len {
+            if raw[i + j] != key[j] { ok = false; break; }
+        }
+        if ok {
+            var p = srv_skip_ws(raw, i + key.len, raw.len);
+            if p < raw.len && raw[p] == 58 {
+                p = srv_skip_ws(raw, p + 1, raw.len);
+                if p < raw.len && raw[p] == 34 {
+                    p = p + 1;
+                    if srv_buf_starts(raw, p, raw.len, "none") || srv_buf_starts(raw, p, raw.len, "off") { return 0; }
+                    if srv_buf_starts(raw, p, raw.len, "low") || srv_buf_starts(raw, p, raw.len, "minimal") { return 1; }
+                    if srv_buf_starts(raw, p, raw.len, "high") || srv_buf_starts(raw, p, raw.len, "xhigh") || srv_buf_starts(raw, p, raw.len, "max") { return 3; }
+                    return 2;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return 2;
+}
+
 // Blocks until the next valid POST /v1/chat/completions arrives, automatically serving /health & /v1/models.
 fn srv_next_chat(eng: HonkEngine&, ctx: HonkContext&, srv: OpenAIServerState&, msgs: ChatMessages&, max_tokens: i64&) -> bool {
     var req_flags: i64[3] = [0, 2048, 0];

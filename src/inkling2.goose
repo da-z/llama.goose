@@ -809,9 +809,9 @@ fn run_inkling2_gpu(
     //    go into VRAM first, then remaining VRAM slots are spread evenly across prelude 0..5 & coda 18..23!
     let blob_bytes: i64 = 4478992;
     let total_exp: i64 = L * 128; // 3072
-    let pc_base: i64 = if max_seq <= 8192 { 84 } else if max_seq <= 16384 { 64 } else { 40 };
+    let pc_base: i64 = if max_seq <= 8192 { 96 } else if max_seq <= 16384 { 68 } else { 40 };
     let pc_hot_per_layer: i64 = if use_df2 { pc_base - 8 } else { pc_base }; // exact per-layer count -> n_hot divisible by 12 & 4 (zero bank overflow!)
-    let n_hot: i64 = 12 * 128 + 12 * pc_hot_per_layer; // e.g. 2448 VRAM experts (10.5 GiB) + 2.3 GiB dense/KV/DF2 = 12.8 GiB
+    let n_hot: i64 = 12 * 128 + 12 * pc_hot_per_layer; // e.g. 2592 VRAM experts (11.1 GiB) + 2.3 GiB dense/KV/DF2 = 13.4 GiB (zero spill on 16 GB!)
     let vram_per_bank: i64 = n_hot / 4;
     let cold_total: i64 = total_exp - n_hot;
     let host_b4: i64 = (cold_total + 1) / 2;
@@ -1541,6 +1541,11 @@ fn run_inkling2_gpu(
 
             if serve_port > 0 {
                 if !srv_next_chat(eng, srv_ctx, srv, srv_msgs, srv_req_max) { break; }
+                let eff_lvl = srv_parse_reasoning_effort(srv_ctx.body);
+                let eff_str: const u8[:] = if eff_lvl == 0 { "Thinking effort level: 0" }
+                                           else if eff_lvl == 1 { "Thinking effort level: 0.2" }
+                                           else if eff_lvl == 3 { "Thinking effort level: 0.9" }
+                                           else { "Thinking effort level: 0.7" };
                 var effort_emitted = false;
                 for mi in 0..srv_msgs.roles.len {
                     let r = srv_msgs.roles[mi];
@@ -1548,7 +1553,7 @@ fn run_inkling2_gpu(
                     let ml = srv_msgs.lens[mi];
                     if !effort_emitted && r != 0 {
                         prompt.push(200002); prompt.push(200004);
-                        bsl_encode_prompt_idx(tok_idx, "Thinking effort level: 0", prompt);
+                        bsl_encode_prompt_idx(tok_idx, eff_str, prompt);
                         prompt.push(200010);
                         effort_emitted = true;
                     }
@@ -1563,10 +1568,11 @@ fn run_inkling2_gpu(
                 }
                 if !effort_emitted {
                     prompt.push(200002); prompt.push(200004);
-                    bsl_encode_prompt_idx(tok_idx, "Thinking effort level: 0", prompt);
+                    bsl_encode_prompt_idx(tok_idx, eff_str, prompt);
                     prompt.push(200010);
                 }
-                prompt.push(200001); prompt.push(200004);
+                prompt.push(200001);
+                if eff_lvl == 0 { prompt.push(200004); }
                 srv_trim_prompt(prompt, max_seq - 64);
                 n_gen = srv_req_max;
             } else {
@@ -1609,13 +1615,19 @@ fn run_inkling2_gpu(
             // 2. DFlash-2 Speculative Decode Loop (draft 7 -> verify 8 -> accept 1..8 -> commit taps)
             let t_dec0 = clock_ns();
             var gen_toks: u32[>..] = [];
+            var in_think = false;
             var hit_eos = (anchor == 200006 || anchor == 199999);
             if !hit_eos {
                 gen_toks.push(anchor);
-                if serve_port > 0 && anchor < 200000 {
-                    srv_piece.resize(0, 0);
-                    bsl_append_token(vocab_raw, tok_off, tok_len, anchor, srv_piece);
-                    let _ = srv_emit_piece(srv_ctx, srv, "content", srv_piece);
+                if serve_port > 0 {
+                    if anchor == 200008 {
+                        in_think = true;
+                        let _ = srv_emit_piece(srv_ctx, srv, "content", "<think>\n");
+                    } else if anchor < 200000 {
+                        srv_piece.resize(0, 0);
+                        bsl_append_token(vocab_raw, tok_off, tok_len, anchor, srv_piece);
+                        let _ = srv_emit_piece(srv_ctx, srv, "content", srv_piece);
+                    }
                 }
             }
 
@@ -1676,12 +1688,26 @@ fn run_inkling2_gpu(
                 // Emit newly accepted tokens: cand_b8[1..n_acc-1] + next_anchor
                 for b in 1..n_acc {
                     let nt = cand_b8[b];
-                    if nt == 200006 || nt == 199999 { hit_eos = true; break; }
+                    if nt == 200006 || nt == 199999 {
+                        if serve_port > 0 && in_think {
+                            in_think = false;
+                            let _ = srv_emit_piece(srv_ctx, srv, "content", "\n</think>\n");
+                        }
+                        hit_eos = true; break;
+                    }
                     if gen_toks.len >= n_gen { break; }
                     gen_toks.push(nt);
                     if serve_port > 0 {
-                        if nt == 200010 {
-                            if !srv_emit_piece(srv_ctx, srv, "content", "\n\n") { hit_eos = true; break; }
+                        if nt == 200008 {
+                            in_think = true;
+                            if !srv_emit_piece(srv_ctx, srv, "content", "<think>\n") { hit_eos = true; break; }
+                        } else if nt == 200010 {
+                            if in_think {
+                                in_think = false;
+                                if !srv_emit_piece(srv_ctx, srv, "content", "\n</think>\n\n") { hit_eos = true; break; }
+                            } else {
+                                if !srv_emit_piece(srv_ctx, srv, "content", "\n\n") { hit_eos = true; break; }
+                            }
                         } else if nt < 200000 {
                             srv_piece.resize(0, 0);
                             bsl_append_token(vocab_raw, tok_off, tok_len, nt, srv_piece);
@@ -1691,12 +1717,24 @@ fn run_inkling2_gpu(
                 }
                 if !hit_eos && gen_toks.len < n_gen {
                     if next_anchor == 200006 || next_anchor == 199999 {
+                        if serve_port > 0 && in_think {
+                            in_think = false;
+                            let _ = srv_emit_piece(srv_ctx, srv, "content", "\n</think>\n");
+                        }
                         hit_eos = true;
                     } else {
                         gen_toks.push(next_anchor);
                         if serve_port > 0 {
-                            if next_anchor == 200010 {
-                                if !srv_emit_piece(srv_ctx, srv, "content", "\n\n") { hit_eos = true; }
+                            if next_anchor == 200008 {
+                                in_think = true;
+                                if !srv_emit_piece(srv_ctx, srv, "content", "<think>\n") { hit_eos = true; }
+                            } else if next_anchor == 200010 {
+                                if in_think {
+                                    in_think = false;
+                                    if !srv_emit_piece(srv_ctx, srv, "content", "\n</think>\n\n") { hit_eos = true; }
+                                } else {
+                                    if !srv_emit_piece(srv_ctx, srv, "content", "\n\n") { hit_eos = true; }
+                                }
                             } else if next_anchor < 200000 {
                                 srv_piece.resize(0, 0);
                                 bsl_append_token(vocab_raw, tok_off, tok_len, next_anchor, srv_piece);
