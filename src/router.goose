@@ -87,6 +87,7 @@ root struct RtState {
     ram_total_t: i64,
     cpu_threads: i64,
     cpu_model: u8[>..],
+    active_backend: u8[>..],
 
     // Performance & history
     req_seq: i64,
@@ -672,7 +673,13 @@ fn rt_append_hardware_json(st: const RtState&, out: u8[>..]&) {
     format(out, ",\"cpu\":\""); rt_json_esc(out, st.cpu_model);
     format(out, "\",\"threads\":", st.cpu_threads);
     format(out, ",\"ram_gb\":"); rt_fmt_tenths(out, st.ram_total_t);
-    format(out, ",\"engine\":\"llama.goose (Pure Goose · Vulkan 1.4)\"}");
+    format(out, ",\"engine\":\"llama.goose (");
+    if st.active_backend.len > 0 {
+        rt_json_esc(out, st.active_backend);
+    } else {
+        format(out, "CUDA / ROCm / Vulkan 1.4");
+    }
+    format(out, ")\"}");
 }
 
 fn rt_append_requests_json(st: const RtState&, out: u8[>..]&) {
@@ -1241,6 +1248,15 @@ fn rt_drain_completed_job(st: RtState&) {
         }
     }
     if p_ms_t > 0 { st.last_ttft_t = p_ms_t; }
+    if find(tail, "\"backend\":\"CUDA\"") >= 0 {
+        st.active_backend.resize(0, 0); format(st.active_backend, "CUDA PTX + Graphs");
+    } else if find(tail, "\"backend\":\"ROCm\"") >= 0 {
+        st.active_backend.resize(0, 0); format(st.active_backend, "ROCm/HIP + Graphs");
+    } else if find(tail, "\"backend\":\"Metal\"") >= 0 {
+        st.active_backend.resize(0, 0); format(st.active_backend, "Metal");
+    } else if find(tail, "\"backend\":\"Vulkan\"") >= 0 {
+        st.active_backend.resize(0, 0); format(st.active_backend, "Vulkan 1.4");
+    }
 
     var ts_buf: u8[>..] = []; ts_buf.resize(16, 0);
     let ts_len = rt_now_hms(ts_buf);
@@ -1283,7 +1299,7 @@ fn run_router_server(config_path: const u8[:], port_override: i64) {
         gpu_name: [], vram_used_mib: 0, vram_total_mib: 0, gpu_util_pct: 0, gpu_temp_c: 0,
         gpu_power_w_t: 0, gpu_power_lim_t: 0, pcie_gen_cur: 0, pcie_gen_max: 0,
         pcie_width_cur: 0, pcie_width_max: 0, gpu_clk: 0, gpu_clk_max: 0, mem_clk: 0, mem_clk_max: 0,
-        ram_used_t: 0, ram_total_t: 0, cpu_threads: 0, cpu_model: [],
+        ram_used_t: 0, ram_total_t: 0, cpu_threads: 0, cpu_model: [], active_backend: [],
         req_seq: 0, decode_tps_t: 0, prefill_tps_t: 0, last_ttft_t: 0,
         decode_hist_t: [], prefill_hist_t: [], requests: [], logs: []
     };
@@ -1310,7 +1326,7 @@ fn run_router_server(config_path: const u8[:], port_override: i64) {
     }
 
     var banner: u8[>..] = [];
-    format(banner, "llama.goose --router [pure Goose, ", st.models.len, " models]: http://127.0.0.1:", st.port, " (worker :", st.worker_port, ", idle=", st.idle_unload_sec, "s)");
+    format(banner, "llama.goose --router [", st.models.len, " models]: http://127.0.0.1:", st.port, " (worker :", st.worker_port, ", idle=", st.idle_unload_sec, "s)");
     print(banner);
     rt_add_log(st, "router", "info", banner);
 
