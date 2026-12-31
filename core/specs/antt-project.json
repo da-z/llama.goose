@@ -1,0 +1,14 @@
+{
+  "name": "LlamaGooseSpec",
+  "src": ".",
+  "native-extensions": ["nat"],
+  "mounts": {
+    "std": "../../upstream/rattle/antt/lib",
+    "native": "../../upstream/rattle/antt/lib/native",
+    "reals": "../../upstream/rattle/antt/lib/reals",
+    "RattleIeee": "../../upstream/rattle/rattle/logic/semantics/ieee",
+    "RattleFloats": "../../upstream/rattle/rattle/logic/floats",
+    "RattleIntegers": "../../upstream/rattle/rattle/logic/semantics/integers",
+    "GooseLogic": "../../upstream/goose-antt/goose_logic"
+  }
+}

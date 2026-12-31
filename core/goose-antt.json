@@ -1,0 +1,80 @@
+{
+  "name": "llama_core",
+  "entry": "main.goose",
+  "sources": ["llama_core.goose", "main.goose"],
+  "proofs-dir": "proofs",
+  "use-floats": true,
+  "check-non-vacuity": true,
+  "native-extensions": ["nat"],
+  "spec-mounts": {
+    "LlamaGooseSpec": "specs"
+  },
+  "spec-imports": [
+    "from LlamaGooseSpec use ValidQ4, ValidScale4, ValidDequant4, ValidQ8, ValidScale8, ValidDequant8, ValidMeanSq, ValidEps, ValidRmsDenom, ValidScore, ValidShift, ValidAct, ValidTrig, ValidRopeOut, ValidPos, ValidMaxSeq, ValidQ4x16, ValidDequant4x16",
+    "from RattleFloats.Value use val",
+    "from reals.Rational.Rat use 𝟘, 𝟙, ◌≤◌",
+    "from std.Bool use true",
+    "from RattleIntegers.Integer use pos, ◌≤ℤ◌, ◌<ℤ◌",
+    "from std.Path use ◌≡◌"
+  ],
+  "model-fns": [
+    "gguf_q4_0_dequant",
+    "gguf_q8_0_dequant",
+    "llama_rmsnorm_denom",
+    "llama_softmax_shift",
+    "llama_rope_x0",
+    "llama_rope_x1",
+    "llama_kv_slot_ok",
+    "gguf_q4_0_dequant16"
+  ],
+  "contracts": [
+    {
+      "file": "llama_core.goose",
+      "func": "gguf_q4_0_dequant",
+      "requires-antt": "ValidQ4 q_c × ValidScale4 scale",
+      "ensures-antt": "ValidDequant4 result × (val q_c ≡ 𝟘 → val result ≡ 𝟘) × (val scale ≡ 𝟘 → val result ≡ 𝟘)"
+    },
+    {
+      "file": "llama_core.goose",
+      "func": "gguf_q8_0_dequant",
+      "requires-antt": "ValidQ8 q_i × ValidScale8 scale",
+      "ensures-antt": "ValidDequant8 result × (val q_i ≡ 𝟘 → val result ≡ 𝟘) × (val scale ≡ 𝟘 → val result ≡ 𝟘)"
+    },
+    {
+      "file": "llama_core.goose",
+      "func": "llama_rmsnorm_denom",
+      "requires-antt": "ValidMeanSq mean_sq × ValidEps eps",
+      "ensures-antt": "ValidRmsDenom result"
+    },
+    {
+      "file": "llama_core.goose",
+      "func": "llama_softmax_shift",
+      "requires-antt": "ValidScore score × ValidScore mx × (val score ≤ val mx)",
+      "ensures-antt": "ValidShift result"
+    },
+    {
+      "file": "llama_core.goose",
+      "func": "llama_rope_x0",
+      "requires-antt": "ValidAct x0 × ValidAct x1 × ValidTrig c × ValidTrig s",
+      "ensures-antt": "ValidRopeOut result × ((val c ≡ 𝟙 × val s ≡ 𝟘) → val result ≡ val x0)"
+    },
+    {
+      "file": "llama_core.goose",
+      "func": "llama_rope_x1",
+      "requires-antt": "ValidAct x0 × ValidAct x1 × ValidTrig c × ValidTrig s",
+      "ensures-antt": "ValidRopeOut result × ((val c ≡ 𝟙 × val s ≡ 𝟘) → val result ≡ val x1)"
+    },
+    {
+      "file": "llama_core.goose",
+      "func": "llama_kv_slot_ok",
+      "requires-antt": "ValidPos kv_pos × ValidMaxSeq max_seq",
+      "ensures-antt": "result ≡ true → (pos 0 ≤ℤ kv_pos) × (kv_pos <ℤ max_seq)"
+    },
+    {
+      "file": "llama_core.goose",
+      "func": "gguf_q4_0_dequant16",
+      "requires-antt": "ValidQ4x16 q_c × ValidScale4 scale",
+      "ensures-antt": "ValidDequant4x16 result"
+    }
+  ]
+}

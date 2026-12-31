@@ -1,0 +1,66 @@
+from GooseLogic.Floats use F32x16, Float
+from GooseLogic.Proofs use F32InRange
+from RattleIntegers.Integer use ℤ, pos, ◌≤ℤ◌, ◌<ℤ◌
+from reals.Rational.Rat use 𝟘, 𝟙, ◌//◌, ◌-◌
+
+abbrev pub ValidQ4 : Float → Type 0
+ValidQ4 x = F32InRange (𝟘 - (8 // 1)) (8 // 1) x
+
+abbrev pub ValidScale4 : Float → Type 0
+ValidScale4 x = F32InRange 𝟘 (4 // 1) x
+
+abbrev pub ValidDequant4 : Float → Type 0
+ValidDequant4 x = F32InRange (𝟘 - (32 // 1)) (32 // 1) x
+
+abbrev pub ValidQ8 : Float → Type 0
+ValidQ8 x = F32InRange (𝟘 - (128 // 1)) (128 // 1) x
+
+abbrev pub ValidScale8 : Float → Type 0
+ValidScale8 x = F32InRange 𝟘 𝟙 x
+
+abbrev pub ValidDequant8 : Float → Type 0
+ValidDequant8 x = F32InRange (𝟘 - (128 // 1)) (128 // 1) x
+
+abbrev pub ValidMeanSq : Float → Type 0
+ValidMeanSq x = F32InRange 𝟘 (255 // 1) x
+
+abbrev pub ValidEps : Float → Type 0
+ValidEps x = F32InRange (1 // 1048576) 𝟙 x
+
+abbrev pub ValidRmsDenom : Float → Type 0
+ValidRmsDenom x = F32InRange (1 // 1048576) (256 // 1) x
+
+abbrev pub ValidScore : Float → Type 0
+ValidScore x = F32InRange (𝟘 - (64 // 1)) (64 // 1) x
+
+abbrev pub ValidShift : Float → Type 0
+ValidShift x = F32InRange (𝟘 - (128 // 1)) 𝟘 x
+
+abbrev pub ValidAct : Float → Type 0
+ValidAct x = F32InRange (𝟘 - (64 // 1)) (64 // 1) x
+
+abbrev pub ValidTrig : Float → Type 0
+ValidTrig x = F32InRange (𝟘 - 𝟙) 𝟙 x
+
+abbrev pub ValidRopeOut : Float → Type 0
+ValidRopeOut x = F32InRange (𝟘 - (128 // 1)) (128 // 1) x
+
+abbrev pub ValidPos : ℤ → Type 0
+ValidPos p = (pos 0 ≤ℤ p) × (p <ℤ pos 131072)
+
+abbrev pub ValidMaxSeq : ℤ → Type 0
+ValidMaxSeq m = (pos 1 ≤ℤ m) × (m ≤ℤ pos 131072)
+
+abbrev pub ValidQ4x16 : F32x16 → Type 0
+ValidQ4x16 v =
+  ValidQ4 v.l0 × ValidQ4 v.l1 × ValidQ4 v.l2 × ValidQ4 v.l3 ×
+  ValidQ4 v.l4 × ValidQ4 v.l5 × ValidQ4 v.l6 × ValidQ4 v.l7 ×
+  ValidQ4 v.l8 × ValidQ4 v.l9 × ValidQ4 v.l10 × ValidQ4 v.l11 ×
+  ValidQ4 v.l12 × ValidQ4 v.l13 × ValidQ4 v.l14 × ValidQ4 v.l15
+
+abbrev pub ValidDequant4x16 : F32x16 → Type 0
+ValidDequant4x16 v =
+  ValidDequant4 v.l0 × ValidDequant4 v.l1 × ValidDequant4 v.l2 × ValidDequant4 v.l3 ×
+  ValidDequant4 v.l4 × ValidDequant4 v.l5 × ValidDequant4 v.l6 × ValidDequant4 v.l7 ×
+  ValidDequant4 v.l8 × ValidDequant4 v.l9 × ValidDequant4 v.l10 × ValidDequant4 v.l11 ×
+  ValidDequant4 v.l12 × ValidDequant4 v.l13 × ValidDequant4 v.l14 × ValidDequant4 v.l15

@@ -1,0 +1,8 @@
+.goose-antt/
+**/proofs/antt-project.json
+build/
+bin/llama-goose
+*.o
+*.spv
+*.gguf
+/tmp/
