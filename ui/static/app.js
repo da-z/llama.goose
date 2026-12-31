@@ -832,7 +832,7 @@
     return s.indexOf("</tool_call>", lastOpen) < 0;
   }
 
-  function renderMarkdown(raw) {
+  function renderMarkdown(raw, thinkOpenOverride) {
     let text = stripToolCallsForDisplay(raw);
     let thinkHtml = "";
 
@@ -842,14 +842,16 @@
       const closed = thinkMatch[2] === "</think>";
       text = text.replace(thinkMatch[0], "").trimStart();
       if (thinkBody) {
-        thinkHtml = `<details class="think-block"${closed ? "" : " open"}><summary class="think-trigger"><span class="${closed ? "" : "shimmer-label"}">Thinking</span><span class="think-chev">${ICONS.chev}</span></summary><div class="think-body">${esc(thinkBody)}</div></details>`;
+        const isOpen = typeof thinkOpenOverride === "boolean" ? thinkOpenOverride : !closed;
+        thinkHtml = `<details class="think-block"${isOpen ? " open" : ""}><summary class="think-trigger"><span class="${closed ? "" : "shimmer-label"}">Thinking</span><span class="think-chev">${ICONS.chev}</span></summary><div class="think-body">${esc(thinkBody)}</div></details>`;
       }
     } else if (text.includes("</think>")) {
       const idx = text.indexOf("</think>");
       const thinkBody = text.slice(0, idx).trim();
       text = text.slice(idx + 8).trimStart();
       if (thinkBody) {
-        thinkHtml = `<details class="think-block"><summary class="think-trigger"><span>Thinking</span><span class="think-chev">${ICONS.chev}</span></summary><div class="think-body">${esc(thinkBody)}</div></details>`;
+        const isOpen = typeof thinkOpenOverride === "boolean" ? thinkOpenOverride : false;
+        thinkHtml = `<details class="think-block"${isOpen ? " open" : ""}><summary class="think-trigger"><span>Thinking</span><span class="think-chev">${ICONS.chev}</span></summary><div class="think-body">${esc(thinkBody)}</div></details>`;
       }
     }
 
@@ -2294,12 +2296,58 @@
 
   function updateStreamingMessage(msg) {
     const bodyEl = document.getElementById("streaming-msg-body");
-    if (bodyEl) {
-      const scrollEl = document.getElementById("chat-scroll");
-      const stick = isNearBottom(scrollEl);
-      bodyEl.innerHTML = renderMarkdown(msg.content) + '<span class="cursor-blink"></span>';
-      if (stick) scrollChatBottom();
+    if (!bodyEl) return;
+    const scrollEl = document.getElementById("chat-scroll");
+    const stick = isNearBottom(scrollEl);
+    const html = renderMarkdown(msg.content, msg._thinkOpen) + '<span class="cursor-blink"></span>';
+
+    // Update Thinking block in-place so high-speed streaming never destroys <summary> mid-click.
+    const existingDetails = bodyEl.querySelector(":scope > details.think-block");
+    if (existingDetails) {
+      const tmp = document.createElement("div");
+      tmp.innerHTML = html;
+      const newDetails = tmp.querySelector(":scope > details.think-block");
+      if (newDetails) {
+        const oldBody = existingDetails.querySelector(".think-body");
+        const newBody = newDetails.querySelector(".think-body");
+        if (oldBody && newBody && oldBody.textContent !== newBody.textContent) {
+          oldBody.textContent = newBody.textContent;
+        }
+        const oldLbl = existingDetails.querySelector(".think-trigger > span:first-child");
+        const newLbl = newDetails.querySelector(".think-trigger > span:first-child");
+        if (oldLbl && newLbl && oldLbl.className !== newLbl.className) {
+          oldLbl.className = newLbl.className;
+        }
+        const nowClosed = !(newLbl && newLbl.classList.contains("shimmer-label"));
+        if (typeof msg._thinkOpen !== "boolean" && nowClosed && !msg._thinkAutoClosed) {
+          msg._thinkAutoClosed = true;
+          existingDetails.open = false;
+        }
+        newDetails.remove();
+        let restEl = bodyEl.querySelector(":scope > .stream-rest");
+        if (!restEl) {
+          restEl = document.createElement("div");
+          restEl.className = "stream-rest";
+          while (existingDetails.nextSibling) existingDetails.nextSibling.remove();
+          bodyEl.appendChild(restEl);
+        }
+        restEl.innerHTML = tmp.innerHTML;
+        if (stick) scrollChatBottom();
+        return;
+      }
     }
+
+    bodyEl.innerHTML = html;
+    const det = bodyEl.querySelector(":scope > details.think-block");
+    if (det && !det.dataset.boundThink) {
+      det.dataset.boundThink = "1";
+      det.addEventListener("click", (e) => {
+        if (e.target && e.target.closest("summary.think-trigger")) {
+          msg._thinkOpen = !det.open;
+        }
+      });
+    }
+    if (stick) scrollChatBottom();
   }
 
   // =========================================================================
@@ -2993,7 +3041,7 @@
           const waitLabel = tel.loading_model ? `Loading ${esc(tel.loading_model)}...` : "Thinking...";
           bodyHtml = `<div class="live-activity-row"><span class="shimmer-label">${waitLabel}</span></div>`;
         } else {
-          bodyHtml = `${renderMarkdown(m.content)}${m.streaming && !hasRunningTool ? '<span class="cursor-blink"></span>' : ""}`;
+          bodyHtml = `${renderMarkdown(m.content, m._thinkOpen)}${m.streaming && !hasRunningTool ? '<span class="cursor-blink"></span>' : ""}`;
         }
 
         return `
