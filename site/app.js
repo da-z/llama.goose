@@ -173,7 +173,7 @@
         { ours: true,  cells: ["llama.goose", "Vulkan + DFlash-2 (497-tok pp / quicksort, route-prior 0.8)", 6070, 295.6] },
         { ours: true,  cells: ["llama.goose", "Vulkan + MTP (32K ctx, Q8_0 KV)", 229, 273.7] },
         { ours: true,  cells: ["llama.goose", "Vulkan + DFlash-2 (497-tok pp / quicksort, exact Top-8)", 4745, 198.1] },
-        { ours: true,  cells: ["llama.goose", "CUDA PTX + DFlash-2 (8K ctx, quicksort, route-prior 0.8)", 156, 115.2] },
+        { ours: true,  cells: ["llama.goose", "CUDA PTX + OMMA FP4 + DFlash-2 (8K ctx, quicksort, route-prior 0.8)", 165, 190.3] },
       ],
       foot: "Measured on one local RTX 5080 (16 GB) + Ryzen 7 9800X3D with PCIe 5.0 expert streaming. Basalt CUDA DFlash-2 local basalt-bench: 12,362 (16K) / 22,098 (32K) prefill; 389 conv, 308 prose, 796 struct (513.8 community-1 avg). On Qwen4 35B-A3B, Vulkan is currently faster than CUDA on 16 GB cards because Vulkan caches host-mapped PCIe cold experts in GPU L2.",
     },
