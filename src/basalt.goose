@@ -13,6 +13,7 @@ import math;
 import gguf;
 import file_io;
 import basalt_fmt;
+import cpu_nvfp4;
 import qwen_df2;
 import qwen_mtp;
 import server;
@@ -891,6 +892,172 @@ fn bsl_wake_gpu_p0(has_wake: bool) {
     }
 }
 
+struct B8LayerPipes {
+    is_gdn: bool,
+    hn1: i64, ad: i64, ai: i64, au: i64, cap: i64,
+    p0: i64, p1: i64, p2: i64, p3: i64, p4: i64, p5: i64,
+    cnf: i64, fd: i64, fi: i64, fu: i64,
+    rt: i64, sg: i64, shgu: i64, rt_plan: i64,
+    shd: i64, mgu: i64, mdn: i64, cnn: i64,
+}
+
+fn bsl_run_b8_hybrid_40l(
+    L: i64, V: i64, host_bank_cap: i64, blob_u32: i64, cpu_max_t: i64,
+    p8_hn0: i64, p8_q_hcn: i64, p8_ple_k: i64, p8_ple_v: i64, p8_ple_st: i64,
+    p8_od: i64, p8_ou: i64, p8_lm: i64, p8_a1: i64, p8_a2: i64,
+    lp: const B8LayerPipes[:],
+    slot_map: const u32[:], host_exp: const u32[:], ue4m3_half_lut: const f32[256],
+    b8_cur: i64, b8_top_ids: i64, b8_top_w: i64, b8_dn_tmp: i64,
+    top_ids_h: u32[:], top_w_h: f32[:], cur_h: f32[:],
+    x_pack: f32[:], tw_pack: f32[:], y_mid: distinct f32[:], y_out: distinct f32[:],
+    c_hidx: i64[:], c_cnt: i64[:], c_ts: i64[:]
+) -> f64 {
+    let t0 = clock_ns();
+    var emap: i64[256] = [-1; 256];
+    var g_eid: i64[64] = [0; 64];
+    var g_cnt: i64[64] = [0; 64];
+    var g_ts: i64[512] = [0; 512];
+
+    for l in 0..L {
+        let p = lp[l];
+        vk_cmd_select(106);
+        vk_cmd_begin();
+        if l == 0 {
+            vk_cmd_dispatch(p8_hn0, 4, 8, 1); vk_cmd_barrier();
+        } else {
+            vk_cmd_dispatch(lp[l - 1].cnn, 4, 8, 1); vk_cmd_barrier();
+        }
+        if l == 1 {
+            vk_cmd_dispatch(p8_ple_k, 2048, 1, 1);
+            vk_cmd_dispatch(p8_ple_v, 512, 1, 1); vk_cmd_barrier();
+            vk_cmd_dispatch(p8_ple_st, 4, 1, 1); vk_cmd_barrier();
+            vk_cmd_dispatch(p.hn1, 4, 8, 1); vk_cmd_barrier();
+        }
+        if l == 0 || l == 1 {
+            vk_cmd_dispatch(p8_q_hcn, 32, 8, 1); vk_cmd_barrier();
+        }
+        vk_cmd_dispatch(p.ad, 256, 1, 1);
+        vk_cmd_dispatch(p.ai, 4, 8, 1); vk_cmd_barrier();
+        vk_cmd_dispatch(p.au, 128, 1, 1); vk_cmd_barrier();
+        if p.cap >= 0 {
+            vk_cmd_dispatch(p.cap, 8, 8, 1);
+        }
+        if p.is_gdn {
+            vk_cmd_dispatch(p.p0, 192, 1, 1);
+            vk_cmd_dispatch(p.p1, 16, 1, 1); vk_cmd_barrier();
+            vk_cmd_dispatch(p.p2, 32, 8, 1);
+            vk_cmd_dispatch(p.p3, 32, 4, 1); vk_cmd_barrier();
+            vk_cmd_dispatch(p.p4, 32, 8, 1); vk_cmd_barrier();
+            vk_cmd_dispatch(p.p5, 512, 1, 1); vk_cmd_barrier();
+        } else {
+            vk_cmd_dispatch(p.p0, 128, 1, 1);
+            vk_cmd_dispatch(p.p1, 128, 1, 1);
+            vk_cmd_dispatch(p.p2, 128, 1, 1); vk_cmd_barrier();
+            vk_cmd_dispatch(p.p3, 2, 8, 1); vk_cmd_barrier();
+            vk_cmd_dispatch(p.p4, 16, 8, 1); vk_cmd_barrier();
+            vk_cmd_dispatch(p.p5, 512, 1, 1); vk_cmd_barrier();
+        }
+        vk_cmd_dispatch(p.cnf, 4, 8, 1); vk_cmd_barrier();
+        vk_cmd_dispatch(p.fd, 256, 1, 1);
+        vk_cmd_dispatch(p.fi, 4, 8, 1); vk_cmd_barrier();
+        vk_cmd_dispatch(p.fu, 128, 1, 1); vk_cmd_barrier();
+        vk_cmd_dispatch(p.rt, 256, 1, 1);
+        vk_cmd_dispatch(p.sg, 1, 8, 1);
+        vk_cmd_dispatch(p.shgu, 32, 1, 1); vk_cmd_barrier();
+        vk_cmd_dispatch(p.rt_plan, 1, 1, 1);
+        vk_cmd_end();
+        let _ = vk_cmd_resubmit_timed();
+
+        vk_cmd_select(107);
+        vk_cmd_begin();
+        vk_cmd_dispatch(p.shd, 512, 1, 1);
+        vk_cmd_dispatch(p.mgu, 64, 64, 1); vk_cmd_barrier();
+        vk_cmd_dispatch(p.mdn, 64, 64, 1);
+        vk_cmd_end();
+        let _ = vk_cmd_submit_async();
+
+        vk_download_u32(b8_top_ids, top_ids_h);
+        vk_download_f32(b8_top_w, top_w_h);
+        var ng: i64 = 0;
+        for i in 0..64 {
+            let eid = top_ids_h[i] as i64;
+            if eid >= 256 { continue; }
+            let f = emap[eid];
+            if f < 0 {
+                emap[eid] = ng;
+                g_eid[ng] = eid;
+                g_cnt[ng] = 1;
+                g_ts[ng * 8] = i;
+                ng = ng + 1;
+            } else {
+                let c = g_cnt[f];
+                if c < 8 { g_ts[f * 8 + c] = i; g_cnt[f] = c + 1; }
+            }
+        }
+        var n_cpu: i64 = 0;
+        for g in 0..ng {
+            let eid = g_eid[g];
+            emap[eid] = -1;
+            let c = g_cnt[g];
+            let sm = slot_map[l * 256 + eid];
+            let bank = (sm >> 16) as i64;
+            if bank >= 4 && c <= cpu_max_t {
+                let h_idx = (if bank == 4 { 0 } else { host_bank_cap }) + ((sm & 65535) as i64);
+                c_hidx[n_cpu] = h_idx;
+                c_cnt[n_cpu] = c;
+                for j in 0..c { c_ts[n_cpu * 8 + j] = g_ts[g * 8 + j]; }
+                n_cpu = n_cpu + 1;
+            }
+        }
+        if n_cpu > 0 {
+            vk_download_f32(b8_cur, cur_h);
+            for ci in 0..n_cpu {
+                let cnt = c_cnt[ci];
+                for j in 0..cnt {
+                    let ts = c_ts[ci * 8 + j];
+                    let tok = ts >> 3;
+                    tw_pack[ci * 8 + j] = top_w_h[ts];
+                    let src_b = tok * 2048;
+                    let dst_b = (ci * 8 + j) * 2048;
+                    for d in 0..2048 { x_pack[dst_b + d] = cur_h[src_b + d]; }
+                }
+            }
+            par for ci in 0..n_cpu {
+                let h_idx = c_hidx[ci];
+                let cnt = c_cnt[ci];
+                let xc = x_pack.chunk(ci, 64);
+                let tc = tw_pack.chunk(ci, 64);
+                let mc = y_mid.chunk(ci, 64);
+                let oc = y_out.chunk(ci, 64);
+                cpu_nvfp4_expert_multi(host_exp, h_idx * blob_u32, xc, tc, cnt, ue4m3_half_lut, mc, oc);
+            }
+        }
+        let _ = vk_cmd_wait();
+        if n_cpu > 0 {
+            for ci in 0..n_cpu {
+                let cnt = c_cnt[ci];
+                for j in 0..cnt {
+                    let ts = c_ts[ci * 8 + j];
+                    let ob = (ci * 8 + j) * 2048;
+                    vk_upload_f32_at(b8_dn_tmp, ts * 2048 * 4, y_out[ob .. ob + 2048]);
+                }
+            }
+        }
+    }
+
+    vk_cmd_select(106);
+    vk_cmd_begin();
+    vk_cmd_dispatch(lp[L - 1].cnn, 4, 8, 1); vk_cmd_barrier();
+    vk_cmd_dispatch(p8_od, 256, 1, 1); vk_cmd_barrier();
+    vk_cmd_dispatch(p8_ou, 128, 1, 1); vk_cmd_barrier();
+    vk_cmd_dispatch(p8_lm, (V / 64) as u32, 1, 1); vk_cmd_barrier();
+    vk_cmd_dispatch(p8_a1, 64, 8, 1); vk_cmd_barrier();
+    vk_cmd_dispatch(p8_a2, 1, 8, 1);
+    vk_cmd_end();
+    let _ = vk_cmd_resubmit_timed();
+    return ((clock_ns() - t0) as f64) / 1.0e6;
+}
+
 // Execute all 40 layers of B<=512 hybrid prefill with ping-pong Hardware Async DMA
 // (Slot 16+l Part A, Slot 56+l Part B, Slot 97/98 Cold MoE, Slot 96 Final Combine).
 // Returns (cold_exps, cold_toks, ok); checks every DMA/queue submit to avoid fence deadlocks.
@@ -1009,7 +1176,7 @@ fn bsl_run_hybrid_40l(
 fn run_basalt_gpu(
     model_path: const u8[:], user_prompt: const u8[:], has_prompt: bool,
     n_gen_in: i64, max_seq_in: i64, use_dflash: bool, use_mtp: bool, mtp_th: f32, prof_path: const u8[:], has_prof: bool,
-    do_profile: bool, serve_port: i64, route_prior: f32, route_tail_skip: f32
+    do_profile: bool, serve_port: i64, route_prior: f32, route_tail_skip: f32, cpu_moe_max_t: i64
 ) -> i64 {
     let fd = goose_file_open(model_path);
     if fd < 0 { print("llama.goose [basalt]: failed to open model file"); return 1; }
@@ -1167,6 +1334,14 @@ fn run_basalt_gpu(
     let b_exp4 = vk_buf_create_host(host_bank_cap * blob_bytes);  // Host bank 4 (pinned)
     let b_exp5 = vk_buf_create_host(host_bank_cap * blob_bytes);  // Host bank 5 (pinned)
     let b_slot_map = vk_buf_create_host(L * 256 * 4);
+    let use_b8_hybrid: bool = (cpu_moe_max_t > 0) && (goose_is_apple() == 0);
+    let b8_cpu_max_t: i64 = if cpu_moe_max_t > 0 { cpu_moe_max_t } else { 0 };
+    var host_exp: u32[>..] = [];
+    if use_b8_hybrid {
+        host_exp.resize((L * 256 - vram_cap + 16) * blob_u32, 0);
+    }
+    var ue4m3_half_lut: f32[256] = [0.0; 256];
+    cpu_build_ue4m3_half_lut(ue4m3_half_lut);
 
     // Optional hot-expert profile (20B header + 10,240 hottest-first `(eid << 16) | layer` u32s)
     var is_hot: u8[>..] = []; is_hot.resize(L * 256, 0);
@@ -1327,6 +1502,10 @@ fn run_basalt_gpu(
                 if host_cnt >= host_bank_cap { bank = 5; lslot = host_cnt - host_bank_cap; }
                 let b_dst = if bank == 4 { b_exp4 } else { b_exp5 };
                 vk_upload_u32_at(b_dst, lslot * blob_bytes, u_tmp);
+                if use_b8_hybrid {
+                    let hbase = host_cnt * blob_u32;
+                    for w in 0..blob_u32 { host_exp[hbase + w] = u_tmp[w]; }
+                }
                 slot_map[l * 256 + eid] = ((bank as u32) << 16) | (lslot as u32);
                 host_cnt = host_cnt + 1;
             }
@@ -1651,6 +1830,10 @@ fn run_basalt_gpu(
     var pr64_cnf: i64 = -1; var pr64_rt: i64 = -1; var pr64_top: i64 = -1; var pr64_cnt: i64 = -1; var pr64_plan: i64 = -1;
     var pr64_mgu: i64 = -1; var pr64_mdn: i64 = -1; var pr64_cnn: i64 = -1;
     var pr64_shg: i64 = -1; var pr64_shd: i64 = -1;
+    var b8_cur: i64 = -1; var b8_top_ids: i64 = -1; var b8_top_w: i64 = -1; var b8_dn_tmp: i64 = -1;
+    var p8_hn0_g: i64 = -1; var p8_q_hcn_g: i64 = -1; var p8_ple_k_g: i64 = -1; var p8_ple_v_g: i64 = -1; var p8_ple_st_g: i64 = -1;
+    var p8_od_g: i64 = -1; var p8_ou_g: i64 = -1; var p8_lm_g: i64 = -1; var p8_a1_g: i64 = -1; var p8_a2_g: i64 = -1;
+    var p8_layers: B8LayerPipes[>..] = [];
     if use_spec {
         b8_res_hc   = vk_buf_create_host(8 * 8192 * 4);
         b8_ple_in   = vk_buf_create_host(8 * 2048 * 4);
@@ -1662,7 +1845,7 @@ fn run_basalt_gpu(
         let b8_hc_ndb   = vk_buf_create(8 * 1024 * 4);
         let b8_hc_ds    = vk_buf_create(8 * 256 * 4);
         let b8_inj4     = vk_buf_create(8 * 4 * 4);
-        let b8_cur      = vk_buf_create(8 * 2048 * 4);
+        b8_cur          = if use_b8_hybrid { vk_buf_create_host(8 * 2048 * 4) } else { vk_buf_create(8 * 2048 * 4) };
         let b8_cur_q8   = vk_buf_create(8 * 512 * 4);
         let b8_cur_db   = vk_buf_create(8 * 256 * 4);
         let b8_blk_out  = vk_buf_create(8 * 2048 * 4);
@@ -1674,15 +1857,15 @@ fn run_basalt_gpu(
         let b8_att_k    = vk_buf_create(8 * 512 * 4);
         let b8_att_v    = vk_buf_create(8 * 512 * 4);
         let b8_rt_log   = vk_buf_create(8 * 256 * 4);
-        let b8_top_ids  = vk_buf_create(8 * 8 * 4);
-        let b8_top_w    = vk_buf_create(8 * 8 * 4);
+        b8_top_ids      = if use_b8_hybrid { vk_buf_create_host(8 * 8 * 4) } else { vk_buf_create(8 * 8 * 4) };
+        b8_top_w        = if use_b8_hybrid { vk_buf_create_host(8 * 8 * 4) } else { vk_buf_create(8 * 8 * 4) };
         let b8_moe_mid  = vk_buf_create(8 * 8 * 512 * 4);
         let b8_plan_eid = vk_buf_create(64 * 4);
         let b8_plan_cnt = vk_buf_create(64 * 4);
         let b8_plan_ts  = vk_buf_create(64 * 8 * 4);
         let b8_plan_n   = vk_buf_create(4);
         b8_all_top      = vk_buf_create_host(L * 64 * 4);
-        let b8_dn_tmp   = vk_buf_create(64 * 2048 * 4);
+        b8_dn_tmp       = if use_b8_hybrid { vk_buf_create_host(64 * 2048 * 4) } else { vk_buf_create(64 * 2048 * 4) };
         let b8_sh_q8    = vk_buf_create(8 * 128 * 4);
         let b8_sh_db    = vk_buf_create(8 * 64 * 4);
         let b8_sh_out   = vk_buf_create(8 * 2048 * 4);
@@ -1723,17 +1906,24 @@ fn run_basalt_gpu(
         gdn_idx = 0; att_idx = 0;
         let p8_hn0 = vk_pipe_create(SHADER_PUPS_HC_NORM_B8, 3, 1);
         vk_pipe_bind(p8_hn0, [b8_res_hc, b_hc_norm, bsl_u32_1(0)], [b8_hc_n]);
+        p8_hn0_g = p8_hn0; p8_q_hcn_g = p8_q_hcn; p8_ple_k_g = p8_ple_k; p8_ple_v_g = p8_ple_v; p8_ple_st_g = p8_ple_st;
+        p8_lm_g = p8_lm; p8_a1_g = p8_a1; p8_a2_g = p8_a2;
         vk_cmd_dispatch(p8_hn0, 4, 8, 1); vk_cmd_barrier();
 
         for l in 0..L {
             let a_hc = (l * 2) as u32;
             let f_hc = (l * 2 + 1) as u32;
+            var p8_hn1_l: i64 = -1;
+            var p8_cap_l: i64 = -1;
+            var p8_p0: i64 = -1; var p8_p1: i64 = -1; var p8_p2: i64 = -1;
+            var p8_p3: i64 = -1; var p8_p4: i64 = -1; var p8_p5: i64 = -1;
             if l == 1 {
                 vk_cmd_dispatch(p8_ple_k, 2048, 1, 1);
                 vk_cmd_dispatch(p8_ple_v, 512, 1, 1); vk_cmd_barrier();
                 vk_cmd_dispatch(p8_ple_st, 4, 1, 1); vk_cmd_barrier();
                 let p8_hn1 = vk_pipe_create(SHADER_PUPS_HC_NORM_B8, 3, 1);
                 vk_pipe_bind(p8_hn1, [b8_res_hc, b_hc_norm, bsl_u32_1(a_hc * 8192)], [b8_hc_n]);
+                p8_hn1_l = p8_hn1;
                 vk_cmd_dispatch(p8_hn1, 4, 8, 1); vk_cmd_barrier();
             }
             let p8_ad = vk_pipe_create(SHADER_BASALT_GEMM_I8_B8_SILU25, 5, 1);
@@ -1753,10 +1943,12 @@ fn run_basalt_gpu(
                 let tidx = ((l - 20) / 4) as u32;
                 let p8_cap = vk_pipe_create(SHADER_QDF2_COPY_TAP_B8, 2, 1);
                 vk_pipe_bind(p8_cap, [b8_cur, bsl_u32_1(tidx)], [df.b_tfeat]);
+                p8_cap_l = p8_cap;
                 vk_cmd_dispatch(p8_cap, 8, 8, 1);
             }
 
-            if (l % 4) != 3 {
+            let is_gdn_l: bool = (l % 4) != 3;
+            if is_gdn_l {
                 let gl = gdn_idx as u32;
                 let c_gl = bsl_u32_1(gl);
                 let p8_qkv = tensor_pipe_gemm_i8_b8_coop();
@@ -1772,6 +1964,7 @@ fn run_basalt_gpu(
                 let p8_go  = tensor_pipe_gemm_i8_dp4a_b8();
                 vk_pipe_bind(p8_go, [b8_mid_q8, b8_mid_db, b_gdn_out_w, b_gdn_out_s, bsl_u32_4(2048, 256, gl * 2048 * 256, gl * 2048)], [b8_blk_out]);
                 if gl == 0 { pr8_qkv = p8_qkv; pr8_gdn = p8_gdn; pr8_gnm = p8_gnm; pr8_go = p8_go; }
+                p8_p0 = p8_qkv; p8_p1 = p8_ba; p8_p2 = p8_sc; p8_p3 = p8_gdn; p8_p4 = p8_gnm; p8_p5 = p8_go;
                 vk_cmd_dispatch(p8_qkv, 192, 1, 1);
                 vk_cmd_dispatch(p8_ba, 16, 1, 1); vk_cmd_barrier();
                 vk_cmd_dispatch(p8_sc, 32, 8, 1);
@@ -1795,6 +1988,7 @@ fn run_basalt_gpu(
                 let p8_ao  = tensor_pipe_gemm_i8_dp4a_b8();
                 vk_pipe_bind(p8_ao, [b8_mid_q8, b8_mid_db, b_att_o_w, b_att_o_s, bsl_u32_4(2048, 256, al * 2048 * 256, al * 2048)], [b8_blk_out]);
                 if al == 0 { pr8_aq = p8_aq; pr8_qa = p8_qa; pr8_ao = p8_ao; }
+                p8_p0 = p8_aq; p8_p1 = p8_ak; p8_p2 = p8_av; p8_p3 = p8_kvw; p8_p4 = p8_qa; p8_p5 = p8_ao;
                 vk_cmd_dispatch(p8_aq, 128, 1, 1);
                 vk_cmd_dispatch(p8_ak, 128, 1, 1);
                 vk_cmd_dispatch(p8_av, 128, 1, 1); vk_cmd_barrier();
@@ -1828,7 +2022,7 @@ fn run_basalt_gpu(
             let p8_shd = tensor_pipe_gemm_i8_dp4a_b8();
             vk_pipe_bind(p8_shd, [b8_sh_q8, b8_sh_db, b_sh_d_w, b_sh_d_s, bsl_u32_4(2048, 32, lu * 2048 * 32, lu * 2048)], [b8_sh_out]);
             let p8_rt_plan = vk_pipe_create(SHADER_BASALT_ROUTER_TOP8_PLAN_B8, 4, 7);
-            vk_pipe_bind(p8_rt_plan, [b8_rt_log, b_slot_map, b_rd_cfg, bsl_u32_1(lu)], [b8_top_ids, b8_top_w, b8_plan_eid, b8_plan_cnt, b8_plan_ts, b8_plan_n, b8_all_top]);
+            vk_pipe_bind(p8_rt_plan, [b8_rt_log, b_slot_map, b_rd_cfg, bsl_u32_2(lu, if use_b8_hybrid { b8_cpu_max_t as u32 } else { 0 })], [b8_top_ids, b8_top_w, b8_plan_eid, b8_plan_cnt, b8_plan_ts, b8_plan_n, b8_all_top]);
             let p8_mgu = vk_pipe_create(SHADER_BASALT_MOE_NVFP4_GATE_UP_F32_B8, 14, 1);
             vk_pipe_bind(p8_mgu, [b8_cur, b8_plan_eid, b8_plan_cnt, b8_plan_ts, b8_plan_n, b_slot_map, b_exp0, b_exp1, b_exp2, b_exp3, b_exp4, b_exp5, b_ue4m3_lut, bsl_u32_4(lu, 110593, 36864, 110592)], [b8_moe_mid]);
             let p8_mdn = vk_pipe_create(SHADER_BASALT_MOE_NVFP4_DOWN_F32_B8, 15, 1);
@@ -1848,12 +2042,20 @@ fn run_basalt_gpu(
             let p8_cnn = vk_pipe_create(SHADER_BASALT_HC_COMBINE_NORM_MOE_B8, 7, 4);
             vk_pipe_bind(p8_cnn, [b8_dn_tmp, b8_top_ids, b8_sh_out, b8_sh_gt, b8_inj4, b_hc_norm, bsl_u32_2(h_next * 8192, do_n)], [b8_res_hc, b8_hc_n, b8_hc_nq8, b8_hc_ndb]);
             if l == 39 { pr8_mred = p8_cnn; }
+            p8_layers.push(B8LayerPipes {
+                is_gdn: is_gdn_l, hn1: p8_hn1_l, ad: p8_ad, ai: p8_ai, au: p8_au, cap: p8_cap_l,
+                p0: p8_p0, p1: p8_p1, p2: p8_p2, p3: p8_p3, p4: p8_p4, p5: p8_p5,
+                cnf: p8_cnf, fd: p8_fd, fi: p8_fi, fu: p8_fu,
+                rt: p8_rt, sg: p8_sg, shgu: p8_shgu, rt_plan: p8_rt_plan,
+                shd: p8_shd, mgu: p8_mgu, mdn: p8_mdn, cnn: p8_cnn,
+            });
             vk_cmd_dispatch(p8_cnn, 4, 8, 1); vk_cmd_barrier();
         }
         let p8_od = vk_pipe_create(SHADER_BASALT_GEMM_I8_B8_SILU25, 5, 1);
         vk_pipe_bind(p8_od, [b8_hc_nq8, b8_hc_ndb, b_hc_dn_w, b_hc_dn_s, bsl_u32_4(256, 512, o_hc * 256 * 512, o_hc * 256)], [b8_hc_ds]);
         let p8_ou = vk_pipe_create(SHADER_BASALT_HC_UP_MIX_Q8_B8_COOP, 5, 3);
         vk_pipe_bind(p8_ou, [b8_hc_ds, b_hc_up_w, b_hc_up_s, b8_hc_n, bsl_u32_2(o_hc * 8192 * 16, o_hc * 8192)], [b8_cur, b8_cur_q8, b8_cur_db]);
+        p8_od_g = p8_od; p8_ou_g = p8_ou;
         vk_cmd_dispatch(p8_od, 256, 1, 1); vk_cmd_barrier();
         vk_cmd_dispatch(p8_ou, 128, 1, 1); vk_cmd_barrier();
         vk_cmd_dispatch(p8_lm, (V / 64) as u32, 1, 1); vk_cmd_barrier();
@@ -2276,6 +2478,23 @@ fn run_basalt_gpu(
     var cold_meta_h: u32[2] = [0; 2];
     var cold_info_h: u32[>..] = [];
     var cold_ts_h: u32[>..] = [];
+    var b8_top_ids_h: u32[64] = [0; 64];
+    var b8_top_w_h: f32[64] = [0.0; 64];
+    var b8_cur_h: f32[>..] = [];
+    var b8_x_pack: f32[>..] = [];
+    var b8_tw_pack: f32[>..] = [];
+    var b8_y_mid: f32[>..] = [];
+    var b8_y_out: f32[>..] = [];
+    var b8_c_hidx: i64[64] = [0; 64];
+    var b8_c_cnt: i64[64] = [0; 64];
+    var b8_c_ts: i64[512] = [0; 512];
+    if use_b8_hybrid {
+        b8_cur_h.resize(8 * 2048, 0.0);
+        b8_x_pack.resize(64 * 8 * 2048, 0.0);
+        b8_tw_pack.resize(64 * 8, 0.0);
+        b8_y_mid.resize(64 * 8 * 1024, 0.0);
+        b8_y_out.resize(64 * 8 * 2048, 0.0);
+    }
     var dma_eid_h: u32[>..] = [];
     var dma_cnt_h: u32[>..] = [];
     var dma_ts_h: u32[>..] = [];
@@ -2465,8 +2684,21 @@ fn run_basalt_gpu(
             vk_upload_f32(b8_res_hc, hc_b8);
             vk_upload_f32(b8_ple_in, ple_b8);
             vk_upload_u32(b_pos_buf, [pos, pos + 8]);
-            vk_cmd_select(3);
-            let _ = vk_cmd_resubmit_timed();
+            if use_b8_hybrid {
+                let _ = bsl_run_b8_hybrid_40l(
+                    L, V, host_bank_cap, blob_u32, b8_cpu_max_t,
+                    p8_hn0_g, p8_q_hcn_g, p8_ple_k_g, p8_ple_v_g, p8_ple_st_g,
+                    p8_od_g, p8_ou_g, p8_lm_g, p8_a1_g, p8_a2_g,
+                    p8_layers, slot_map, host_exp, ue4m3_half_lut,
+                    b8_cur, b8_top_ids, b8_top_w, b8_dn_tmp,
+                    b8_top_ids_h, b8_top_w_h, b8_cur_h,
+                    b8_x_pack, b8_tw_pack, b8_y_mid, b8_y_out,
+                    b8_c_hidx, b8_c_cnt, b8_c_ts
+                );
+            } else {
+                vk_cmd_select(3);
+                let _ = vk_cmd_resubmit_timed();
+            }
             vk_upload_u32(b8_n_acc, [8]);
             vk_cmd_select(4);
             let _ = vk_cmd_resubmit_timed();
@@ -2534,6 +2766,14 @@ fn run_basalt_gpu(
                             swap_list_h[pf_swaps * 4 + 3] = sm & 65535;
                             slot_map[le] = old_sm;
                             slot_map[ole] = sm;
+                            if use_b8_hybrid {
+                                let h_bank = (sm >> 16) as i64;
+                                let h_idx = (if h_bank == 4 { 0 } else { host_bank_cap }) + ((sm & 65535) as i64);
+                                let ole_off = exp_off + bf.exp_layers[ole / 256].offset + (ole % 256) * blob_bytes;
+                                let _ = goose_file_pread(fd, ole_off, raw_tmp);
+                                let hbase = h_idx * blob_u32;
+                                for w in 0..blob_u32 { host_exp[hbase + w] = rd_u32(raw_tmp, w * 4) as u32; }
+                            }
                             vram_owner[vic] = le;
                             swap_epoch[le] = pf_ep;
                             swap_epoch[ole] = pf_ep;
@@ -2697,8 +2937,22 @@ fn run_basalt_gpu(
             vk_upload_u32(b_pos_buf, [pos, pos + 8]);
             t_cemb_ms = t_cemb_ms + ((clock_ns() - t_ce0) as f64) / 1.0e6;
 
-            vk_cmd_select(3);
-            let dt3 = (vk_cmd_resubmit_timed() as f64) / 1.0e6;
+            var dt3: f64 = 0.0;
+            if use_b8_hybrid {
+                dt3 = bsl_run_b8_hybrid_40l(
+                    L, V, host_bank_cap, blob_u32, b8_cpu_max_t,
+                    p8_hn0_g, p8_q_hcn_g, p8_ple_k_g, p8_ple_v_g, p8_ple_st_g,
+                    p8_od_g, p8_ou_g, p8_lm_g, p8_a1_g, p8_a2_g,
+                    p8_layers, slot_map, host_exp, ue4m3_half_lut,
+                    b8_cur, b8_top_ids, b8_top_w, b8_dn_tmp,
+                    b8_top_ids_h, b8_top_w_h, b8_cur_h,
+                    b8_x_pack, b8_tw_pack, b8_y_mid, b8_y_out,
+                    b8_c_hidx, b8_c_cnt, b8_c_ts
+                );
+            } else {
+                vk_cmd_select(3);
+                dt3 = (vk_cmd_resubmit_timed() as f64) / 1.0e6;
+            }
             gpu_ms = gpu_ms + dt3; t_s3_ms = t_s3_ms + dt3;
             vk_download_u32(b8_ver_toks, ver_toks);
 
@@ -2782,6 +3036,14 @@ fn run_basalt_gpu(
                                 swap_list_h[step_swaps * 4 + 3] = sm & 65535;
                                 slot_map[le] = old_sm;
                                 slot_map[ole] = sm;
+                                if use_b8_hybrid {
+                                    let h_bank = (sm >> 16) as i64;
+                                    let h_idx = (if h_bank == 4 { 0 } else { host_bank_cap }) + ((sm & 65535) as i64);
+                                    let ole_off = exp_off + bf.exp_layers[ole / 256].offset + (ole % 256) * blob_bytes;
+                                    let _ = goose_file_pread(fd, ole_off, raw_tmp);
+                                    let hbase = h_idx * blob_u32;
+                                    for w in 0..blob_u32 { host_exp[hbase + w] = rd_u32(raw_tmp, w * 4) as u32; }
+                                }
                                 vram_owner[vic] = le;
                                 swap_epoch[le] = ep;
                                 swap_epoch[ole] = ep;

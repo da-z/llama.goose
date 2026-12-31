@@ -746,13 +746,14 @@ fn basalt_router_top8_plan_b8(
     Plan_ts: u32[:],          // [64 * 8]
     Plan_n: u32[:],           // [1]
     All_top: u32[:],          // [L * 64]
-    cfg: const u32[:]         // [layer]
+    cfg: const u32[:]         // [layer, cpu_max_t]
 ) {
     gpu_workgroup(256, 1, 1);
     let lx = gpu_lx();
     let b = lx >> 5;
     let lane = lx & 31;
     let l = cfg[0];
+    let cpu_max_t = cfg[1];
     let lam = RdCfg[0];
     let tskip = RdCfg[1];
 
@@ -760,6 +761,8 @@ fn basalt_router_top8_plan_b8(
     var sTw: f32[64] = [0.0; 64];
     var sMap: u32[256] = [0; 256];
     var sCnt: u32[64] = [0; 64];
+    var sEid: u32[64] = [0; 64];
+    var sTs: u32[512] = [0; 512];
     sMap[lx] = 64;
 
     let lb = b * 256 + lane;
@@ -858,24 +861,37 @@ fn basalt_router_top8_plan_b8(
             let found = sMap[eid];
             if found == 64 {
                 sMap[eid] = ng;
+                sEid[ng] = eid;
                 sCnt[ng] = 1;
-                Plan_eid[ng] = eid;
-                Plan_ts[ng * 8] = i as u32;
+                sTs[ng * 8] = i as u32;
                 ng = ng + 1;
             } else {
                 let c = sCnt[found];
                 if c < 8 {
-                    Plan_ts[found * 8 + c] = i as u32;
+                    sTs[found * 8 + c] = i as u32;
                     sCnt[found] = c + 1;
                 }
             }
         }
+        var out_n: u32 = 0;
         var g2: u32 = 0;
         while g2 < ng {
-            Plan_cnt[g2] = sCnt[g2];
+            let eid = sEid[g2];
+            let c = sCnt[g2];
+            let is_cold: bool = (SlotMap[l * 256 + eid] >> 16) >= 4;
+            if !(cpu_max_t > 0 && is_cold && c <= cpu_max_t) {
+                Plan_eid[out_n] = eid;
+                Plan_cnt[out_n] = c;
+                var j: u32 = 0;
+                while j < c {
+                    Plan_ts[out_n * 8 + j] = sTs[g2 * 8 + j];
+                    j = j + 1;
+                }
+                out_n = out_n + 1;
+            }
             g2 = g2 + 1;
         }
-        Plan_n[0] = ng;
+        Plan_n[0] = out_n;
     }
 }
 

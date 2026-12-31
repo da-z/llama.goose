@@ -1613,6 +1613,7 @@ fn main() {
     var prof_path: u8[>..] = [];
     var route_prior: f32 = 0.0;
     var route_tail_skip: f32 = 0.0;
+    var cpu_moe_max_t: i64 = 0;
     var has_prof: bool = false;
     var use_cpu: bool = false;
     var do_profile: bool = false;
@@ -1691,6 +1692,12 @@ fn main() {
             abuf.resize(0, 0);
             arg(ai, abuf);
             route_tail_skip = parse_f32_simple(abuf);
+        } else if str_eq(abuf, "--cpu-moe") && ai + 1 < argc {
+            ai = ai + 1;
+            abuf.resize(0, 0);
+            arg(ai, abuf);
+            let parsed = parse_i64(abuf);
+            if parsed >= 0 && parsed <= 8 { cpu_moe_max_t = parsed; }
         } else if str_eq(abuf, "--prompt") && ai + 1 < argc {
             ai = ai + 1;
             user_prompt.resize(0, 0);
@@ -1776,7 +1783,7 @@ fn main() {
     }
     if basalt_is_magic(hdr) {
         goose_file_close(peek_fd);
-        let _ = run_basalt_gpu(model_path, user_prompt, has_prompt, n_gen, max_seq_arg, has_dflash, use_mtp, mtp_th, prof_path, has_prof, do_profile, serve_port, route_prior, route_tail_skip);
+        let _ = run_basalt_gpu(model_path, user_prompt, has_prompt, n_gen, max_seq_arg, has_dflash, use_mtp, mtp_th, prof_path, has_prof, do_profile, serve_port, route_prior, route_tail_skip, cpu_moe_max_t);
         return;
     }
     let is_st = st_is_safetensors(hdr, fsize);
