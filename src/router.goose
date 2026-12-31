@@ -23,6 +23,7 @@ struct RtModelSpec {
     context: i64,
     output: i64,
     size_gb_t: i64,
+    vision: bool,
 }
 
 struct RtReqRec {
@@ -419,6 +420,7 @@ fn rt_load_config(path: const u8[:], st: RtState&) -> bool {
                     var mctx: i64 = 8192;
                     var mout: i64 = 2048;
                     var msz_t: i64 = 0;
+                    var mvision: bool = false;
                     p = p + 1;
                     while p < raw.len {
                         p = rt_skip_ws(raw, p, raw.len);
@@ -434,6 +436,10 @@ fn rt_load_config(path: const u8[:], st: RtState&) -> bool {
                         else if rt_eq(mk, "drafter") { p = rt_read_jstr(raw, p, raw.len, mdraft); }
                         else if rt_eq(mk, "context") { mctx = rt_parse_i64(raw, p, raw.len); p = rt_skip_jval(raw, p, raw.len); }
                         else if rt_eq(mk, "output") { mout = rt_parse_i64(raw, p, raw.len); p = rt_skip_jval(raw, p, raw.len); }
+                        else if rt_eq(mk, "vision") {
+                            mvision = (p + 4 <= raw.len && raw[p] == 116 && raw[p + 1] == 114 && raw[p + 2] == 117 && raw[p + 3] == 101);
+                            p = rt_skip_jval(raw, p, raw.len);
+                        }
                         else if rt_eq(mk, "args") && p < raw.len && raw[p] == 91 {
                             p = p + 1;
                             var prev_was_model = false;
@@ -471,7 +477,7 @@ fn rt_load_config(path: const u8[:], st: RtState&) -> bool {
                         drafter_off: draft_off, drafter_len: mdraft.len,
                         mpath_off: mpath_off, mpath_len: mpath.len,
                         args_off: args_off, args_len: margs.len,
-                        context: mctx, output: mout, size_gb_t: msz_t
+                        context: mctx, output: mout, size_gb_t: msz_t, vision: mvision
                     });
                 } else {
                     p = rt_skip_jval(raw, p, raw.len);
@@ -603,6 +609,7 @@ fn rt_append_models_json(st: const RtState&, out: u8[>..]&) {
         format(out, "\",\"context\":", m.context, ",\"output\":", m.output);
         format(out, ",\"available\":", if avail { "true" } else { "false" });
         format(out, ",\"size_gb\":"); rt_fmt_tenths(out, m.size_gb_t);
+        format(out, ",\"vision\":", (if m.vision { "true" } else { "false" }));
         format(out, ",\"loaded\":", if is_loaded { "true" } else { "false" });
         format(out, ",\"loading\":", if is_loading { "true" } else { "false" }, "}");
     }
@@ -1308,7 +1315,7 @@ fn run_router_server(config_path: const u8[:], port_override: i64) {
     rt_add_log(st, "router", "info", banner);
 
     var req_buf: u8[>..] = [];
-    req_buf.resize(262144, 0);
+    req_buf.resize(8388608, 0);
 
     while rt_should_stop() == 0 {
         rt_drain_completed_job(st);

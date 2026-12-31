@@ -167,6 +167,7 @@
     activeChatId: initialActiveChatId,
     confirmDeleteChatId: null,
     attachedElements: [],
+    attachedImages: [],
     onceCache: {},
     navBusy: false,
     selectedModel: (initialActiveChat && initialActiveChat.model) || "",
@@ -1996,9 +1997,19 @@
     if (sysParts.length > 0) {
       loopMessages.push({ role: "system", content: sysParts.join("\n\n") });
     }
+    const toApiUserContent = (txt, imgs) => {
+      if (!Array.isArray(imgs) || imgs.length === 0) return txt;
+      const parts = [];
+      if (txt) parts.push({ type: "text", text: txt });
+      for (const im of imgs) {
+        const url = typeof im === "string" ? im : (im && im.dataUrl ? im.dataUrl : "");
+        if (url) parts.push({ type: "image_url", image_url: { url } });
+      }
+      return parts.length > 0 ? parts : txt;
+    };
     for (const m of state.messages) {
       if (m.role === "user") {
-        loopMessages.push({ role: "user", content: m.content });
+        loopMessages.push({ role: "user", content: toApiUserContent(m.content, m.images) });
       } else if (m.role === "assistant" && !m.stopped) {
         if (Array.isArray(m.toolHistory) && m.toolHistory.length > 0) {
           for (const h of m.toolHistory) loopMessages.push(h);
@@ -2006,7 +2017,7 @@
         if (m.content) loopMessages.push({ role: "assistant", content: m.content });
       }
     }
-    loopMessages.push({ role: "user", content: text });
+    loopMessages.push({ role: "user", content: toApiUserContent(text, attachedImgs) });
 
     const userMsg = { role: "user", content: text, ts: Date.now() };
     if (attached.length > 0) {
@@ -2892,9 +2903,12 @@
       </div>` : state.messages.map((m, idx) => {
         if (m.role === "user") {
           const tsLbl = m.ts ? formatMsgTime(m.ts) : "";
+          const imgsHtml = Array.isArray(m.images) && m.images.length > 0
+            ? `<div class="msg-user-imgs">${m.images.map((im) => `<img class="msg-user-img" src="${esc(typeof im === "string" ? im : (im.dataUrl || ""))}" alt="${esc((im && im.name) || "image")}">`).join("")}</div>`
+            : "";
           return `
             <div class="msg user">
-              <div class="msg-user-bubble">${esc(m.content)}</div>
+              <div class="msg-user-bubble">${imgsHtml}${m.content ? esc(m.content) : ""}</div>
               <div class="msg-user-actions">
                 <button type="button" class="msg-act-btn" data-user-copy="${idx}" title="Copy">${ICONS.copy}</button>
                 <button type="button" class="msg-act-btn" data-user-fork="${idx}" title="Fork chat" ${state.streaming ? "disabled" : ""}>${ICONS.fork}</button>
@@ -3033,8 +3047,13 @@
               ${settingsHtml}
               ${queueHtml}
               <div class="composer">
-                ${state.attachedElements.length > 0 ? `
+                ${(state.attachedElements.length > 0 || state.attachedImages.length > 0) ? `
                 <div class="composer-attachments">
+                  ${state.attachedImages.map((im, ii) => `
+                    <div class="attach-img-card" title="${esc(im.name || "image")}">
+                      <img src="${esc(im.dataUrl || "")}" alt="${esc(im.name || "image")}">
+                      <button type="button" class="attach-del" data-del-img="${ii}" title="Remove image">×</button>
+                    </div>`).join("")}
                   ${state.attachedElements.map((a) => `
                     <div class="attach-card" title="${esc(a.selector)}">
                       <button type="button" class="attach-del" data-del-attach="${esc(a.id)}" title="Remove">×</button>
@@ -3626,6 +3645,15 @@
       b.addEventListener("click", () => apiUnloadModel());
     });
 
+    document.querySelectorAll("[data-del-img]").forEach((b) => {
+      b.addEventListener("click", () => {
+        const ii = Number(b.getAttribute("data-del-img"));
+        if (isFinite(ii) && ii >= 0 && ii < state.attachedImages.length) {
+          state.attachedImages.splice(ii, 1);
+          renderApp();
+        }
+      });
+    });
     const chatInput = document.getElementById("chat-input");
     if (chatInput) {
       chatInput.addEventListener("input", () => {
@@ -3633,6 +3661,37 @@
         syncActiveChatMeta();
         resizeChatInput(chatInput);
         updateComposerActions();
+      });
+      chatInput.addEventListener("paste", (e) => {
+        const items = e.clipboardData && e.clipboardData.items ? Array.from(e.clipboardData.items) : [];
+        const imgItems = items.filter((it) => it.kind === "file" && /^image\//i.test(it.type));
+        if (imgItems.length === 0) return;
+        e.preventDefault();
+        const curM = currentModelObj();
+        if (!curM || !curM.vision) {
+          showToast("Selected model does not support vision");
+          return;
+        }
+        for (const it of imgItems) {
+          const f = it.getAsFile();
+          if (!f) continue;
+          if (f.size > 6 * 1024 * 1024) {
+            showToast("Image too large (max 6 MB)");
+            continue;
+          }
+          const reader = new FileReader();
+          reader.onload = () => {
+            state.attachedImages.push({
+              dataUrl: String(reader.result || ""),
+              mime: f.type || "image/png",
+              name: f.name || `image-${state.attachedImages.length + 1}.png`,
+              size: f.size,
+            });
+            renderApp();
+            focusChatInput(true);
+          };
+          reader.readAsDataURL(f);
+        }
       });
       chatInput.addEventListener("keydown", (e) => {
         if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {

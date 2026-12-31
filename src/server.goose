@@ -491,6 +491,36 @@ fn srv_parse_chat_req(
                                             p = srv_read_json_str(raw, p, end, seg);
                                             if content.len > 0 { content.push(10); }
                                             for si in 0..seg.len { content.push(seg[si]); }
+                                        } else if srv_buf_eq(part_v, 0, part_v.len, "image_url") {
+                                            var img_url: u8[>..] = [];
+                                            if p < end && raw[p] == 34 {
+                                                p = srv_read_json_str(raw, p, end, img_url);
+                                            } else if p < end && raw[p] == 123 {
+                                                p = p + 1;
+                                                while p < end {
+                                                    p = srv_skip_ws(raw, p, end);
+                                                    if p >= end || raw[p] == 125 { p = p + 1; break; }
+                                                    if raw[p] == 44 { p = p + 1; continue; }
+                                                    if raw[p] != 34 { return false; }
+                                                    var ik: u8[>..] = [];
+                                                    p = srv_read_json_str(raw, p, end, ik);
+                                                    p = srv_skip_ws(raw, p, end);
+                                                    if p >= end || raw[p] != 58 { return false; }
+                                                    p = srv_skip_ws(raw, p + 1, end);
+                                                    if srv_buf_eq(ik, 0, ik.len, "url") && p < end && raw[p] == 34 {
+                                                        p = srv_read_json_str(raw, p, end, img_url);
+                                                    } else {
+                                                        p = srv_skip_json_val(raw, p, end);
+                                                    }
+                                                }
+                                            } else {
+                                                p = srv_skip_json_val(raw, p, end);
+                                            }
+                                            if img_url.len > 0 {
+                                                if content.len > 0 { content.push(10); }
+                                                let kb = (img_url.len * 3) / 4096;
+                                                format(content, "[Image attached (~", (if kb > 0 { kb } else { 1 }), " KB)]");
+                                            }
                                         } else {
                                             p = srv_skip_json_val(raw, p, end);
                                         }
