@@ -2515,6 +2515,34 @@ body.resizing-rail * {
 }
 .tbl tr:hover td { background: var(--hover); }
 .tbl tr.active-row td { background: var(--layer-1); }
+.tbl tr.loaded-row td {
+  background: color-mix(in srgb, var(--ok) 10%, var(--layer-1));
+}
+.tbl tr.loaded-row:hover td {
+  background: color-mix(in srgb, var(--ok) 14%, var(--layer-1));
+}
+.tbl tr.loaded-row td:first-child {
+  box-shadow: inset 3px 0 0 var(--ok);
+}
+.tbl tr.loading-row td {
+  background: color-mix(in srgb, var(--warn) 9%, var(--layer-1));
+}
+.tbl tr.loading-row td:first-child {
+  box-shadow: inset 3px 0 0 var(--warn);
+}
+.tbl-model-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 500;
+}
+.pop-item.loaded {
+  background: color-mix(in srgb, var(--ok) 9%, transparent);
+  box-shadow: inset 2px 0 0 var(--ok);
+}
+.pop-item.loaded.selected {
+  background: color-mix(in srgb, var(--ok) 13%, var(--layer-2));
+}
 .tbl .num { text-align: right; font-family: var(--mono); font-variant-numeric: tabular-nums; }
 
 .hw-grid {

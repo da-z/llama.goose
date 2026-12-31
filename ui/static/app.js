@@ -2454,7 +2454,7 @@
       const meta = [m.quant, m.drafter && m.drafter !== "None" ? m.drafter : "", fmtCtx(m.context)].filter(Boolean).join(" · ");
       const iconCls = m.loaded ? "pop-ico live" : (m.loading ? "pop-ico loading" : "pop-ico");
       return `
-        <button type="button" class="pop-item ${isSel ? "selected" : ""}" data-pick-model="${esc(m.id)}" ${m.available ? "" : "disabled"}>
+        <button type="button" class="pop-item ${isSel ? "selected" : ""} ${m.loaded ? "loaded" : ""}" data-pick-model="${esc(m.id)}" ${m.available ? "" : "disabled"}>
           <span class="${iconCls}">✦</span>
           <span class="pop-item-inline">
             <span class="pop-item-title">${esc(m.name)}</span>
@@ -3100,9 +3100,9 @@
           </thead>
           <tbody>
             ${models.map((m) => `
-              <tr class="${m.loaded ? "active-row" : ""}">
+              <tr class="${m.loaded ? "loaded-row" : (m.loading ? "loading-row" : "")}">
                 <td>
-                  <div style="font-weight:500">${esc(m.name)}</div>
+                  <div class="tbl-model-name">${m.loaded ? '<span class="live-pip"></span>' : (m.loading ? '<span class="live-pip loading"></span>' : "")}<span>${esc(m.name)}</span></div>
                   <div class="mono" style="font-size:11px;color:var(--fg-faint)">${esc(m.id)}</div>
                 </td>
                 <td class="mono">${esc(m.quant)}</td>
