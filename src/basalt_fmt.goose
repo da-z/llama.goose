@@ -153,3 +153,30 @@ fn basalt_print_summary(bf: const BasaltFile&, path: const u8[:]) {
         print(line);
     }
 }
+
+fn basalt_is_inkling2(model_path: const u8[:]) -> bool {
+    let fd = goose_file_open(model_path);
+    if fd < 0 { return false; }
+    var bf = BasaltFile {
+        version: 0, n_sections: 0, file_bytes: 0, part: 0, extra_parts: 0,
+        hdr: [], sections: [], exp_layers: [], n_expert: 256, meta_raw: []
+    };
+    let ok = basalt_open_parse(fd, bf);
+    goose_file_close(fd);
+    if !ok || bf.meta_raw.len < 16 { return false; }
+    // Look for "inkling2" within the first 2 KiB of meta JSON
+    let lim = if bf.meta_raw.len < 2048 { bf.meta_raw.len } else { 2048 };
+    let pat = "inkling2";
+    var i: i64 = 0;
+    while i + pat.len <= lim {
+        if bf.meta_raw[i] == pat[0] {
+            var m = true;
+            for j in 1..pat.len {
+                if bf.meta_raw[i + j] != pat[j] { m = false; break; }
+            }
+            if m { return true; }
+        }
+        i = i + 1;
+    }
+    return false;
+}
