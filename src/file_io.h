@@ -1,43 +1,83 @@
 #pragma once
-// llama.goose: Minimal POSIX pread() streaming helper + SSRF-checked HTTP fetch helper.
+// llama.goose: Cross-platform (POSIX + Win32) pread() streaming helper + SSRF-checked HTTP fetch helper.
 #include <stdint.h>
 #include <string.h>
 #include <ctype.h>
 #include <fcntl.h>
-#include <unistd.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <io.h>
+#include <stdio.h>
+static void goose_wsa_init(void) {
+    static int done = 0;
+    if (!done) { WSADATA wsa; WSAStartup(MAKEWORD(2, 2), &wsa); done = 1; }
+}
+#else
+#include <unistd.h>
 #include <sys/wait.h>
 #include <sys/socket.h>
 #include <netdb.h>
 #include <arpa/inet.h>
+#endif
 
 static int64_t goose_file_open(sl_u8 path) {
     char pbuf[1024];
     int64_t n = path.len < 1023 ? path.len : 1023;
     for (int64_t i = 0; i < n; i++) pbuf[i] = (char)path.data[i];
     pbuf[n] = '\0';
+#ifdef _WIN32
+    return (int64_t)_open(pbuf, _O_RDONLY | _O_BINARY);
+#else
     return (int64_t)open(pbuf, O_RDONLY);
+#endif
 }
 
 static int64_t goose_file_size(int64_t fd) {
+#ifdef _WIN32
+    struct __stat64 st;
+    if (_fstat64((int)fd, &st) != 0) return -1;
+    return (int64_t)st.st_size;
+#else
     struct stat st;
     if (fstat((int)fd, &st) != 0) return -1;
     return (int64_t)st.st_size;
+#endif
 }
 
 static int64_t goose_file_pread(int64_t fd, int64_t off, sl_u8 out) {
     int64_t done = 0;
+#ifdef _WIN32
+    if (_lseeki64((int)fd, off, SEEK_SET) < 0) return 0;
+    while (done < out.len) {
+        int64_t rem = out.len - done;
+        unsigned int chunk = rem > (1LL << 30) ? (1U << 30) : (unsigned int)rem;
+        int n = _read((int)fd, out.data + done, chunk);
+        if (n <= 0) break;
+        done += (int64_t)n;
+    }
+#else
     while (done < out.len) {
         ssize_t n = pread((int)fd, out.data + done, (size_t)(out.len - done), (off_t)(off + done));
         if (n <= 0) break;
         done += (int64_t)n;
     }
+#endif
     return done;
 }
 
 static void goose_file_close(int64_t fd) {
+#ifdef _WIN32
+    if (fd >= 0) _close((int)fd);
+#else
     if (fd >= 0) close((int)fd);
+#endif
 }
 
 static int64_t goose_is_apple(void) {
@@ -90,6 +130,9 @@ static int goose_url_is_public(const char *url) {
     if (strcmp(lhost, "localhost") == 0 || strcmp(lhost, "localhost.localdomain") == 0) return 0;
     if (hi > 6 && strcmp(lhost + hi - 6, ".local") == 0) return 0;
 
+#ifdef _WIN32
+    goose_wsa_init();
+#endif
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_UNSPEC;
@@ -140,6 +183,48 @@ static int64_t goose_http_fetch(sl_u8 url, sl_u8 out_body, sl_u8 out_mime, sl_u8
     ubuf[url.len] = '\0';
     if (!goose_url_is_public(ubuf)) return -2;
 
+#ifdef _WIN32
+    SECURITY_ATTRIBUTES sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE hRead = NULL, hWrite = NULL;
+    if (!CreatePipe(&hRead, &hWrite, &sa, 0)) return -3;
+    SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = hWrite;
+    si.hStdError = hWrite;
+    char cmd[3072];
+    snprintf(cmd, sizeof(cmd),
+        "curl.exe -sS -L --compressed --max-time 15 --max-redirs 5 --max-filesize 2097152 --proto =http,https "
+        "-A \"Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:132.0) Gecko/20100101 Firefox/132.0\" "
+        "-w \"\\n__LG_META__%%{content_type}\\n%%{url_effective}\" -- \"%s\"", ubuf);
+    BOOL okp = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    CloseHandle(hWrite);
+    if (!okp) { CloseHandle(hRead); return -3; }
+    int64_t total = 0;
+    int64_t cap = out_body.len;
+    DWORD nr = 0;
+    while (total < cap) {
+        DWORD chunk = (cap - total) > 65536 ? 65536 : (DWORD)(cap - total);
+        if (!ReadFile(hRead, out_body.data + total, chunk, &nr, NULL) || nr == 0) break;
+        total += (int64_t)nr;
+    }
+    char drain[4096];
+    while (ReadFile(hRead, drain, sizeof(drain), &nr, NULL) && nr > 0) {}
+    CloseHandle(hRead);
+    WaitForSingleObject(pi.hProcess, 15000);
+    DWORD exit_code = 1;
+    GetExitCodeProcess(pi.hProcess, &exit_code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    if (exit_code != 0) return -3;
+#else
     int pfd[2];
     if (pipe(pfd) != 0) return -3;
 
@@ -194,6 +279,7 @@ static int64_t goose_http_fetch(sl_u8 url, sl_u8 out_body, sl_u8 out_mime, sl_u8
     int status = 0;
     waitpid(pid, &status, 0);
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return -3;
+#endif
 
     const char *marker = "\n__LG_META__";
     int64_t mlen = 12;

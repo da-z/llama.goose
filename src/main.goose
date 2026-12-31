@@ -827,7 +827,7 @@ fn run_gpu_backend(
     var p_pf_nffn: i64[>..] = []; p_pf_nffn.resize(w.n_layers, -1);
     var p_pf_gu: i64[>..] = []; p_pf_gu.resize(w.n_layers, -1);
     var p_pf_dn: i64[>..] = []; p_pf_dn.resize(w.n_layers, -1);
-    var has_coop_pf: bool = b_pf_toks >= 0 && b_pf_bcfg >= 0 && b_x_b >= 0 && b_xn_b >= 0
+    var has_coop_pf: bool = (vk_has_coop_mat() != 0) && b_pf_toks >= 0 && b_pf_bcfg >= 0 && b_x_b >= 0 && b_xn_b >= 0
                          && b_qkv_b >= 0 && b_att_b >= 0 && b_gu_b >= 0 && b_h_b >= 0
                          && p_pf_embed >= 0 && p_pf_swiglu >= 0 && p_pf_copy >= 0;
     var nbuf: u8[>..] = [];
