@@ -25,9 +25,12 @@ import inkling2_b8_ptx from "../gpu/inkling2_b8_ptx";
 import inkling2_fp4_ptx from "../gpu/inkling2_fp4_ptx";
 import ink2_df2_shaders from "../gpu/ink2_df2";
 import ink2_df2_ptx from "../gpu/ink2_df2_ptx";
+import inkling2_hip from "../gpu/inkling2_hip";
+import inkling2_b8_hip from "../gpu/inkling2_b8_hip";
+import ink2_df2_hip from "../gpu/ink2_df2_hip";
 
-fn ink2_pipe(vk_s: const u8[:], cu_s: const u8[:], n_ro: i64, n_rw: i64) -> i64 {
-    return vk_pipe_create(if vk_is_cuda() != 0 { cu_s } else { vk_s }, n_ro, n_rw);
+fn ink2_pipe(vk_s: const u8[:], cu_s: const u8[:], hip_s: const u8[:], n_ro: i64, n_rw: i64) -> i64 {
+    return vk_pipe_create(if vk_is_cuda() != 0 { cu_s } else if vk_is_hip() != 0 { hip_s } else { vk_s }, n_ro, n_rw);
 }
 
 fn ink2_u32_6(a: u32, b: u32, c: u32, d: u32, e: u32, f: u32) -> i64 {
@@ -960,23 +963,23 @@ fn run_inkling2_gpu(
 
         // Reusable B=8 Q8_1 quantizer pipelines (ink2_quant_q8_16 handles arbitrary flat K!)
         let c8_qx1 = bsl_u32_4(8 * 2304, 0, 0, 0);
-        let p8_qx1 = ink2_pipe(SHADER_INK2_QUANT_Q8_16, SHADER_INK2_QUANT_Q8_16_PTX, 2, 2);
+        let p8_qx1 = ink2_pipe(SHADER_INK2_QUANT_Q8_16, SHADER_INK2_QUANT_Q8_16_PTX, SHADER_INK2_QUANT_Q8_16_HIP, 2, 2);
         vk_pipe_bind(p8_qx1, [b8_xq, c8_qx1], [b8_xq_q8, b8_xq_d]);
 
         let c8_qx3 = bsl_u32_4(24 * 2304, 0, 0, 0);
-        let p8_qx3 = ink2_pipe(SHADER_INK2_QUANT_Q8_16, SHADER_INK2_QUANT_Q8_16_PTX, 2, 2);
+        let p8_qx3 = ink2_pipe(SHADER_INK2_QUANT_Q8_16, SHADER_INK2_QUANT_Q8_16_PTX, SHADER_INK2_QUANT_Q8_16_HIP, 2, 2);
         vk_pipe_bind(p8_qx3, [b8_xq, c8_qx3], [b8_xq_q8, b8_xq_d]);
 
         let c8_qat = bsl_u32_4(8 * 3072, 0, 0, 0);
-        let p8_qat = ink2_pipe(SHADER_INK2_QUANT_Q8_16, SHADER_INK2_QUANT_Q8_16_PTX, 2, 2);
+        let p8_qat = ink2_pipe(SHADER_INK2_QUANT_Q8_16, SHADER_INK2_QUANT_Q8_16_PTX, SHADER_INK2_QUANT_Q8_16_HIP, 2, 2);
         vk_pipe_bind(p8_qat, [b8_att_out, c8_qat], [b8_att_q8, b8_att_d]);
 
         let c8_qfn = bsl_u32_4(8 * 2304, 0, 0, 0);
-        let p8_qfn = ink2_pipe(SHADER_INK2_QUANT_Q8_16, SHADER_INK2_QUANT_Q8_16_PTX, 2, 2);
+        let p8_qfn = ink2_pipe(SHADER_INK2_QUANT_Q8_16, SHADER_INK2_QUANT_Q8_16_PTX, SHADER_INK2_QUANT_Q8_16_HIP, 2, 2);
         vk_pipe_bind(p8_qfn, [b8_ffn_in, c8_qfn], [b8_ffn_q8, b8_ffn_d]);
 
         let c8_qmd = bsl_u32_4(64 * 1152, 0, 0, 0);
-        let p8_qmd = ink2_pipe(SHADER_INK2_QUANT_Q8_16, SHADER_INK2_QUANT_Q8_16_PTX, 2, 2);
+        let p8_qmd = ink2_pipe(SHADER_INK2_QUANT_Q8_16, SHADER_INK2_QUANT_Q8_16_PTX, SHADER_INK2_QUANT_Q8_16_HIP, 2, 2);
         vk_pipe_bind(p8_qmd, [b8_moe_mid, c8_qmd], [b8_mid_q8, b8_mid_d]);
 
         let use_fp4_cu = vk_cuda_cc() >= 120;
@@ -1000,13 +1003,13 @@ fn run_inkling2_gpu(
         var p8_pk_pm:  i64[12] = [-1; 12];
         var p8_pv_pm:  i64[12] = [-1; 12];
 
-        let p8_rt_sel = ink2_pipe(SHADER_INK2_ROUTER_SELECT_B8, SHADER_INK2_ROUTER_SELECT_B8_PTX, 2, 2);
+        let p8_rt_sel = ink2_pipe(SHADER_INK2_ROUTER_SELECT_B8, SHADER_INK2_ROUTER_SELECT_B8_PTX, SHADER_INK2_ROUTER_SELECT_B8_HIP, 2, 2);
         vk_pipe_bind(p8_rt_sel, [b8_rt_sc, b8_rt_bs], [b8_top_ids, b8_top_w]);
 
-        let p8_moe_plan = ink2_pipe(SHADER_INK2_MOE_PLAN_B8, SHADER_INK2_MOE_PLAN_B8_PTX, 1, 4);
+        let p8_moe_plan = ink2_pipe(SHADER_INK2_MOE_PLAN_B8, SHADER_INK2_MOE_PLAN_B8_PTX, SHADER_INK2_MOE_PLAN_B8_HIP, 1, 4);
         vk_pipe_bind(p8_moe_plan, [b8_top_ids], [b8_uniq_n, b8_uniq_eid, b8_uniq_cnt, b8_uniq_bk]);
 
-        let p8_moe_red = ink2_pipe(SHADER_INK2_MOE_REDUCE_B8, SHADER_INK2_MOE_REDUCE_B8_PTX, 1, 1);
+        let p8_moe_red = ink2_pipe(SHADER_INK2_MOE_REDUCE_B8, SHADER_INK2_MOE_REDUCE_B8_PTX, SHADER_INK2_MOE_REDUCE_B8_HIP, 1, 1);
         vk_pipe_bind(p8_moe_red, [b8_dn_part], [b8_moe_out]);
 
         for l in 0..L {
@@ -1015,7 +1018,7 @@ fn run_inkling2_gpu(
             let rt_cfg = vk_buf_create(8);
             vk_upload_u32_at(rt_cfg, 0, [l as u32]);
             vk_upload_f32_at(rt_cfg, 4, [route_prior]);
-            p8_router[l] = ink2_pipe(SHADER_INK2_ROUTER_SCORES_B8, SHADER_INK2_ROUTER_SCORES_B8_PTX, 5, 2);
+            p8_router[l] = ink2_pipe(SHADER_INK2_ROUTER_SCORES_B8, SHADER_INK2_ROUTER_SCORES_B8_PTX, SHADER_INK2_ROUTER_SCORES_B8_HIP, 5, 2);
             vk_pipe_bind(p8_router[l], [b8_ffn_in, b_router, b_bias, b_slot_map, rt_cfg], [b8_rt_sc, b8_rt_bs]);
             if use_fp4_cu {
                 p8_moe_gu[l] = vk_pipe_create(SHADER_INK2_MOE_FP4_GU_B8_PTX, 14, 1);
@@ -1023,29 +1026,29 @@ fn run_inkling2_gpu(
                 p8_moe_dn[l] = vk_pipe_create(SHADER_INK2_MOE_FP4_DN_B8_PTX, 15, 1);
                 vk_pipe_bind(p8_moe_dn[l], [b8_mid_f16, b8_top_w, b8_uniq_n, b8_uniq_eid, b8_uniq_cnt, b8_uniq_bk, b_slot_map, bank_bufs[0], bank_bufs[1], bank_bufs[2], bank_bufs[3], bank_bufs[4], bank_bufs[5], b_ue4m3, rt_cfg], [b8_dn_part]);
             } else {
-                p8_moe_gu[l] = ink2_pipe(SHADER_INK2_MOE_NVFP4_GU_B8, SHADER_INK2_MOE_NVFP4_GU_B8_PTX, 16, 1);
+                p8_moe_gu[l] = ink2_pipe(SHADER_INK2_MOE_NVFP4_GU_B8, SHADER_INK2_MOE_NVFP4_GU_B8_PTX, SHADER_INK2_MOE_NVFP4_GU_B8_HIP, 16, 1);
                 vk_pipe_bind(p8_moe_gu[l], [b8_ffn_q8, b8_ffn_d, b8_uniq_n, b8_uniq_eid, b8_uniq_cnt, b8_uniq_bk, b_slot_map, bank_bufs[0], bank_bufs[1], bank_bufs[2], bank_bufs[3], bank_bufs[4], bank_bufs[5], b_ue4m3, b_pair_lut, rt_cfg], [b8_moe_mid]);
-                p8_moe_dn[l] = ink2_pipe(SHADER_INK2_MOE_NVFP4_DN_B8, SHADER_INK2_MOE_NVFP4_DN_B8_PTX, 17, 1);
+                p8_moe_dn[l] = ink2_pipe(SHADER_INK2_MOE_NVFP4_DN_B8, SHADER_INK2_MOE_NVFP4_DN_B8_PTX, SHADER_INK2_MOE_NVFP4_DN_B8_HIP, 17, 1);
                 vk_pipe_bind(p8_moe_dn[l], [b8_mid_q8, b8_mid_d, b8_top_w, b8_uniq_n, b8_uniq_eid, b8_uniq_cnt, b8_uniq_bk, b_slot_map, bank_bufs[0], bank_bufs[1], bank_bufs[2], bank_bufs[3], bank_bufs[4], bank_bufs[5], b_ue4m3, b_pair_lut, rt_cfg], [b8_dn_part]);
             }
 
             let c_pq = ink2_u32_7(6552, 2304, l_qw[l], l_qs[l], 0, 0, 8664);
-            p8_pq_l[l] = ink2_pipe(SHADER_INK2_GEMM_Q8_B8, SHADER_INK2_GEMM_Q8_B8_PTX, 5, 1);
+            p8_pq_l[l] = ink2_pipe(SHADER_INK2_GEMM_Q8_B8, SHADER_INK2_GEMM_Q8_B8_PTX, SHADER_INK2_GEMM_Q8_B8_HIP, 5, 1);
             vk_pipe_bind(p8_pq_l[l], [b8_xq_q8, b8_xq_d, b_att_q8, b_att_sc, c_pq], [b8_y_proj]);
 
             let c_po = ink2_u32_7(2304, 3072, l_ow[l], l_os[l], 0, 0, 2304);
-            p8_po_l[l] = ink2_pipe(SHADER_INK2_GEMM_Q8_B8, SHADER_INK2_GEMM_Q8_B8_PTX, 5, 1);
+            p8_po_l[l] = ink2_pipe(SHADER_INK2_GEMM_Q8_B8, SHADER_INK2_GEMM_Q8_B8_PTX, SHADER_INK2_GEMM_Q8_B8_HIP, 5, 1);
             vk_pipe_bind(p8_po_l[l], [b8_att_q8, b8_att_d, b_att_q8, b_att_sc, c_po], [b8_o_out]);
 
             // xq_base_v4: each slot s has 8 * (2304 / 16) = 1152 UVec4!
             let xk0: u32 = if full { 1152 } else { 0 };
             let xv0: u32 = if full { 2304 } else { 0 };
             let c_pk0 = ink2_u32_7(kv_rows, 2304, l_kw[l], l_ks[l], xk0, 6552, 8664);
-            p8_pk_p0[l] = ink2_pipe(SHADER_INK2_GEMM_Q8_B8, SHADER_INK2_GEMM_Q8_B8_PTX, 5, 1);
+            p8_pk_p0[l] = ink2_pipe(SHADER_INK2_GEMM_Q8_B8, SHADER_INK2_GEMM_Q8_B8_PTX, SHADER_INK2_GEMM_Q8_B8_HIP, 5, 1);
             vk_pipe_bind(p8_pk_p0[l], [b8_xq_q8, b8_xq_d, b_att_q8, b_att_sc, c_pk0], [b8_y_proj]);
 
             let c_pv0 = ink2_u32_7(kv_rows, 2304, l_vw[l], l_vs[l], xv0, 7608, 8664);
-            p8_pv_p0[l] = ink2_pipe(SHADER_INK2_GEMM_Q8_B8, SHADER_INK2_GEMM_Q8_B8_PTX, 5, 1);
+            p8_pv_p0[l] = ink2_pipe(SHADER_INK2_GEMM_Q8_B8, SHADER_INK2_GEMM_Q8_B8_PTX, SHADER_INK2_GEMM_Q8_B8_HIP, 5, 1);
             vk_pipe_bind(p8_pv_p0[l], [b8_xq_q8, b8_xq_d, b_att_q8, b_att_sc, c_pv0], [b8_y_proj]);
 
             if l >= 6 && l < 18 {
@@ -1055,10 +1058,10 @@ fn run_inkling2_gpu(
                     p8_pv_pm[cl] = p8_pv_p0[l];
                 } else {
                     let c_pkm = ink2_u32_7(kv_rows, 2304, l_kw[l], l_ks[l], 1152, 6552, 8664);
-                    p8_pk_pm[cl] = ink2_pipe(SHADER_INK2_GEMM_Q8_B8, SHADER_INK2_GEMM_Q8_B8_PTX, 5, 1);
+                    p8_pk_pm[cl] = ink2_pipe(SHADER_INK2_GEMM_Q8_B8, SHADER_INK2_GEMM_Q8_B8_PTX, SHADER_INK2_GEMM_Q8_B8_HIP, 5, 1);
                     vk_pipe_bind(p8_pk_pm[cl], [b8_xq_q8, b8_xq_d, b_att_q8, b_att_sc, c_pkm], [b8_y_proj]);
                     let c_pvm = ink2_u32_7(kv_rows, 2304, l_vw[l], l_vs[l], 2304, 7608, 8664);
-                    p8_pv_pm[cl] = ink2_pipe(SHADER_INK2_GEMM_Q8_B8, SHADER_INK2_GEMM_Q8_B8_PTX, 5, 1);
+                    p8_pv_pm[cl] = ink2_pipe(SHADER_INK2_GEMM_Q8_B8, SHADER_INK2_GEMM_Q8_B8_PTX, SHADER_INK2_GEMM_Q8_B8_HIP, 5, 1);
                     vk_pipe_bind(p8_pv_pm[cl], [b8_xq_q8, b8_xq_d, b_att_q8, b_att_sc, c_pvm], [b8_y_proj]);
                 }
             }
@@ -1080,25 +1083,25 @@ fn run_inkling2_gpu(
                 let dslot: u32 = if s < 3 && full { s as u32 } else { 0 };
                 let mslot: u32 = ci as u32;
                 let c_cp = bsl_u32_2(dslot, mslot);
-                p8_cp_c[ci] = ink2_pipe(SHADER_INK2_CTRL_PAIR_B8, SHADER_INK2_CTRL_PAIR_B8_PTX, 3, 1);
+                p8_cp_c[ci] = ink2_pipe(SHADER_INK2_CTRL_PAIR_B8, SHADER_INK2_CTRL_PAIR_B8_PTX, SHADER_INK2_CTRL_PAIR_B8_HIP, 3, 1);
                 vk_pipe_bind(p8_cp_c[ci], [b8_mix, b8_loop_msgs, c_cp], [b8_ctrl_pair[cs]]);
 
                 let c_dn = bsl_u32_5(64, 4608, c_down[ci], 4608, 64);
-                p8_dn_c[ci] = ink2_pipe(SHADER_INK2_GEMM_F16_B8, SHADER_INK2_GEMM_F16_B8_PTX, 3, 1);
+                p8_dn_c[ci] = ink2_pipe(SHADER_INK2_GEMM_F16_B8, SHADER_INK2_GEMM_F16_B8_PTX, SHADER_INK2_GEMM_F16_B8_HIP, 3, 1);
                 vk_pipe_bind(p8_dn_c[ci], [b8_ctrl_pair[cs], b_ctrl_f16, c_dn], [b8_ctrl_z[cs]]);
 
                 let c_gn = bsl_u32_5(2304, 64, c_gain[ci], 64, 2304);
-                p8_gn_c[ci] = ink2_pipe(SHADER_INK2_GEMM_F16_B8, SHADER_INK2_GEMM_F16_B8_PTX, 3, 1);
+                p8_gn_c[ci] = ink2_pipe(SHADER_INK2_GEMM_F16_B8, SHADER_INK2_GEMM_F16_B8_PTX, SHADER_INK2_GEMM_F16_B8_HIP, 3, 1);
                 vk_pipe_bind(p8_gn_c[ci], [b8_ctrl_z[cs], b_ctrl_f16, c_gn], [b8_ctrl_gain[cs]]);
 
                 let c_fg = bsl_u32_5(2304, 64, c_fget[ci], 64, 2304);
-                p8_fg_c[ci] = ink2_pipe(SHADER_INK2_GEMM_F16_B8, SHADER_INK2_GEMM_F16_B8_PTX, 3, 1);
+                p8_fg_c[ci] = ink2_pipe(SHADER_INK2_GEMM_F16_B8, SHADER_INK2_GEMM_F16_B8_PTX, SHADER_INK2_GEMM_F16_B8_HIP, 3, 1);
                 vk_pipe_bind(p8_fg_c[ci], [b8_ctrl_z[cs], b_ctrl_f16, c_fg], [b8_ctrl_fget[cs]]);
 
                 let out_s: u32 = if s < 3 { s as u32 } else { 0 };
                 let out_buf: i64 = if s < 3 { b8_xq } else { b8_ffn_in };
                 let c_cb = bsl_u32_4(dslot, mslot, n_att_idx + (s as u32), out_s);
-                p8_cb_c[ci] = ink2_pipe(SHADER_INK2_CTRL_BLEND_B8, SHADER_INK2_CTRL_BLEND_B8_PTX, 6, 1);
+                p8_cb_c[ci] = ink2_pipe(SHADER_INK2_CTRL_BLEND_B8, SHADER_INK2_CTRL_BLEND_B8_PTX, SHADER_INK2_CTRL_BLEND_B8_HIP, 6, 1);
                 vk_pipe_bind(p8_cb_c[ci], [b8_mix, b8_loop_msgs, b8_ctrl_gain[cs], b8_ctrl_fget[cs], b_norms, c_cb], [out_buf]);
             }
         }
@@ -1108,7 +1111,7 @@ fn run_inkling2_gpu(
         vk_cmd_begin_reusable();
 
         let c8_en = bsl_u32_2(0, 0);
-        let p8_en = ink2_pipe(SHADER_INK2_RMSNORM_B8, SHADER_INK2_RMSNORM_B8_PTX, 3, 1);
+        let p8_en = ink2_pipe(SHADER_INK2_RMSNORM_B8, SHADER_INK2_RMSNORM_B8_PTX, SHADER_INK2_RMSNORM_B8_HIP, 3, 1);
         vk_pipe_bind(p8_en, [b8_emb_in, b_norms, c8_en], [b8_states]);
         vk_cmd_dispatch(p8_en, 8, 1, 1);
         vk_cmd_barrier();
@@ -1138,7 +1141,7 @@ fn run_inkling2_gpu(
             if v == 5 || v == 23 || v == 41 {
                 let tslot: u32 = if v == 5 { 0 } else if v == 23 { 1 } else { 2 };
                 let c_tp = bsl_u32_2(b_hid, tslot);
-                let p_tp = ink2_pipe(SHADER_INK2_SAVE_TAP_B8, SHADER_INK2_SAVE_TAP_B8_PTX, 2, 1);
+                let p_tp = ink2_pipe(SHADER_INK2_SAVE_TAP_B8, SHADER_INK2_SAVE_TAP_B8_PTX, SHADER_INK2_SAVE_TAP_B8_HIP, 2, 1);
                 vk_pipe_bind(p_tp, [b8_states, c_tp], [b8_taps]);
                 vk_cmd_dispatch(p_tp, 9, 8, 1);
             }
@@ -1152,7 +1155,7 @@ fn run_inkling2_gpu(
                     for i in 0..b_n_blocks { b_blocks[i] = b_pre_blocks[i]; }
                     let mid_prev: u32 = if ((pass - 1) % 2) != 0 { 3 } else { 2 };
                     let c_lm = ink2_u32_11(2, 48, mid_prev, 4, 0, 0, 0, q_loop_base as u32, 0, 0, 0);
-                    let p_lm = ink2_pipe(SHADER_INK2_MIX_NORM_B8, SHADER_INK2_MIX_NORM_B8_PTX, 4, 1);
+                    let p_lm = ink2_pipe(SHADER_INK2_MIX_NORM_B8, SHADER_INK2_MIX_NORM_B8_PTX, SHADER_INK2_MIX_NORM_B8_HIP, 4, 1);
                     vk_pipe_bind(p_lm, [b8_states, b_queries, b_norms, c_lm], [b8_loop_msgs]);
                     vk_cmd_dispatch(p_lm, 48, 8, 1);
                     vk_cmd_barrier();
@@ -1181,13 +1184,13 @@ fn run_inkling2_gpu(
 
             if !has_msgs {
                 let c_am = ink2_u32_11(an, nq, aslots[0], aslots[1], aslots[2], aslots[3], aslots[4], q_att_idx, n_att_idx, 1, 0);
-                let p_am = ink2_pipe(SHADER_INK2_MIX_NORM_B8, SHADER_INK2_MIX_NORM_B8_PTX, 4, 1);
+                let p_am = ink2_pipe(SHADER_INK2_MIX_NORM_B8, SHADER_INK2_MIX_NORM_B8_PTX, SHADER_INK2_MIX_NORM_B8_HIP, 4, 1);
                 vk_pipe_bind(p_am, [b8_states, b_queries, b_norms, c_am], [b8_xq]);
                 vk_cmd_dispatch(p_am, nq, 8, 1);
                 vk_cmd_barrier();
             } else {
                 let c_am = ink2_u32_11(an, nq, aslots[0], aslots[1], aslots[2], aslots[3], aslots[4], q_att_idx, n_att_idx, 0, 0);
-                let p_am = ink2_pipe(SHADER_INK2_MIX_NORM_B8, SHADER_INK2_MIX_NORM_B8_PTX, 4, 1);
+                let p_am = ink2_pipe(SHADER_INK2_MIX_NORM_B8, SHADER_INK2_MIX_NORM_B8_PTX, SHADER_INK2_MIX_NORM_B8_HIP, 4, 1);
                 vk_pipe_bind(p_am, [b8_states, b_queries, b_norms, c_am], [b8_mix]);
                 vk_cmd_dispatch(p_am, nq, 8, 1);
                 vk_cmd_barrier();
@@ -1221,14 +1224,14 @@ fn run_inkling2_gpu(
 
             let is_full_u: u32 = if full { 1 } else { 0 };
             let c_ap = bsl_u32_5(l as u32, v as u32, is_full_u, visit_kv_cap[v], visit_kv_base[v]);
-            let p_ap = ink2_pipe(SHADER_INK2_ATTN_PREP_B8, SHADER_INK2_ATTN_PREP_B8_PTX, 7, 7);
+            let p_ap = ink2_pipe(SHADER_INK2_ATTN_PREP_B8, SHADER_INK2_ATTN_PREP_B8_PTX, SHADER_INK2_ATTN_PREP_B8_HIP, 7, 7);
             vk_pipe_bind(p_ap, [b8_y_proj, b_k_conv, b_v_conv, b_q_clip, b_r_clip, b8_pos, c_ap],
                                [b_k_ring, b_v_ring, b_k_cache, b_v_cache, b8_q_out, b8_r_out, b8_sink_out]);
             vk_cmd_dispatch(p_ap, 8, 1, 1);
             vk_cmd_barrier();
 
             let c_ad = bsl_u32_4(l as u32, is_full_u, visit_kv_cap[v], visit_kv_base[v]);
-            let p_ad = ink2_pipe(SHADER_INK2_ATTN_DECODE_B8, SHADER_INK2_ATTN_DECODE_B8_PTX, 9, 1);
+            let p_ad = ink2_pipe(SHADER_INK2_ATTN_DECODE_B8, SHADER_INK2_ATTN_DECODE_B8_PTX, SHADER_INK2_ATTN_DECODE_B8_HIP, 9, 1);
             vk_pipe_bind(p_ad, [b8_q_out, b8_r_out, b8_sink_out, b8_y_proj, b_rel_tbl, b_k_cache, b_v_cache, b8_pos, c_ad], [b8_att_out]);
             vk_cmd_dispatch(p_ad, 24, 8, 1);
             vk_cmd_barrier();
@@ -1240,7 +1243,7 @@ fn run_inkling2_gpu(
 
             let add_m: u32 = if boundary { 0 } else { 1 };
             let c_pc1 = bsl_u32_5(l as u32, v as u32, add_m, b_hid, 8);
-            let p_pc1 = ink2_pipe(SHADER_INK2_POST_CONV_B8, SHADER_INK2_POST_CONV_B8_PTX, 4, 2);
+            let p_pc1 = ink2_pipe(SHADER_INK2_POST_CONV_B8, SHADER_INK2_POST_CONV_B8_PTX, SHADER_INK2_POST_CONV_B8_HIP, 4, 2);
             vk_pipe_bind(p_pc1, [b8_o_out, b_att_pc, b8_pos, c_pc1], [b_a_ring, b8_states]);
             vk_cmd_dispatch(p_pc1, 9, 1, 1);
             vk_cmd_barrier();
@@ -1256,13 +1259,13 @@ fn run_inkling2_gpu(
 
             if !has_msgs {
                 let c_fm = ink2_u32_11(fn_cnt as u32, 1, fslots[0], fslots[1], fslots[2], fslots[3], fslots[4], q_ffn_idx, n_ffn_idx, 1, 0);
-                let p_fm = ink2_pipe(SHADER_INK2_MIX_NORM_B8, SHADER_INK2_MIX_NORM_B8_PTX, 4, 1);
+                let p_fm = ink2_pipe(SHADER_INK2_MIX_NORM_B8, SHADER_INK2_MIX_NORM_B8_PTX, SHADER_INK2_MIX_NORM_B8_HIP, 4, 1);
                 vk_pipe_bind(p_fm, [b8_states, b_queries, b_norms, c_fm], [b8_ffn_in]);
                 vk_cmd_dispatch(p_fm, 1, 8, 1);
                 vk_cmd_barrier();
             } else {
                 let c_fm = ink2_u32_11(fn_cnt as u32, 1, fslots[0], fslots[1], fslots[2], fslots[3], fslots[4], q_ffn_idx, n_ffn_idx, 0, 0);
-                let p_fm = ink2_pipe(SHADER_INK2_MIX_NORM_B8, SHADER_INK2_MIX_NORM_B8_PTX, 4, 1);
+                let p_fm = ink2_pipe(SHADER_INK2_MIX_NORM_B8, SHADER_INK2_MIX_NORM_B8_PTX, SHADER_INK2_MIX_NORM_B8_HIP, 4, 1);
                 vk_pipe_bind(p_fm, [b8_states, b_queries, b_norms, c_fm], [b8_mix]);
                 vk_cmd_dispatch(p_fm, 1, 8, 1);
                 vk_cmd_barrier();
@@ -1297,7 +1300,7 @@ fn run_inkling2_gpu(
             vk_cmd_barrier();
 
             let c_pc2 = bsl_u32_5(l as u32, v as u32, 1, 8, out_slot);
-            let p_pc2 = ink2_pipe(SHADER_INK2_POST_CONV_B8, SHADER_INK2_POST_CONV_B8_PTX, 4, 2);
+            let p_pc2 = ink2_pipe(SHADER_INK2_POST_CONV_B8, SHADER_INK2_POST_CONV_B8_PTX, SHADER_INK2_POST_CONV_B8_HIP, 4, 2);
             vk_pipe_bind(p_pc2, [b8_moe_out, b_ffn_pc, b8_pos, c_pc2], [b_f_ring, b8_states]);
             vk_cmd_dispatch(p_pc2, 9, 1, 1);
             vk_cmd_barrier();
@@ -1315,13 +1318,13 @@ fn run_inkling2_gpu(
         for i in 0..b_n_blocks { hslots[i] = b_blocks[i]; }
         hslots[b_n_blocks] = b_hid;
         let c8_hm = ink2_u32_11((b_n_blocks + 1) as u32, 1, hslots[0], hslots[1], hslots[2], hslots[3], hslots[4], 0, 1, 1, 0);
-        let p8_hm = ink2_pipe(SHADER_INK2_MIX_NORM_B8, SHADER_INK2_MIX_NORM_B8_PTX, 4, 1);
+        let p8_hm = ink2_pipe(SHADER_INK2_MIX_NORM_B8, SHADER_INK2_MIX_NORM_B8_PTX, SHADER_INK2_MIX_NORM_B8_HIP, 4, 1);
         vk_pipe_bind(p8_hm, [b8_states, b_queries, b_norms, c8_hm], [b8_ffn_in]);
         vk_cmd_dispatch(p8_hm, 1, 8, 1);
         vk_cmd_barrier();
 
         let c_tp3 = bsl_u32_2(0, 3);
-        let p_tp3 = ink2_pipe(SHADER_INK2_SAVE_TAP_B8, SHADER_INK2_SAVE_TAP_B8_PTX, 2, 1);
+        let p_tp3 = ink2_pipe(SHADER_INK2_SAVE_TAP_B8, SHADER_INK2_SAVE_TAP_B8_PTX, SHADER_INK2_SAVE_TAP_B8_HIP, 2, 1);
         vk_pipe_bind(p_tp3, [b8_ffn_in, c_tp3], [b8_taps]);
         vk_cmd_dispatch(p_tp3, 9, 8, 1);
 
@@ -1329,52 +1332,52 @@ fn run_inkling2_gpu(
         vk_cmd_barrier();
 
         let c8_lmh = ink2_u32_7(V as u32, 2304, 0, 0, 0, 0, V as u32);
-        let p8_lmh = ink2_pipe(SHADER_INK2_GEMM_Q8_B8, SHADER_INK2_GEMM_Q8_B8_PTX, 5, 1);
+        let p8_lmh = ink2_pipe(SHADER_INK2_GEMM_Q8_B8, SHADER_INK2_GEMM_Q8_B8_PTX, SHADER_INK2_GEMM_Q8_B8_HIP, 5, 1);
         vk_pipe_bind(p8_lmh, [b8_ffn_q8, b8_ffn_d, b_lm_q8, b_lm_sc, c8_lmh], [b8_logits]);
         vk_cmd_dispatch(p8_lmh, ((V + 3) / 4) as u32, 1, 1);
         vk_cmd_barrier();
 
         let c8_am1 = bsl_u32_1(V as u32);
-        let p8_am1 = ink2_pipe(SHADER_INK2_ARGMAX_P1_B8, SHADER_INK2_ARGMAX_P1_B8_PTX, 2, 2);
+        let p8_am1 = ink2_pipe(SHADER_INK2_ARGMAX_P1_B8, SHADER_INK2_ARGMAX_P1_B8_PTX, SHADER_INK2_ARGMAX_P1_B8_HIP, 2, 2);
         vk_pipe_bind(p8_am1, [b8_logits, c8_am1], [b8_pval, b8_pidx]);
         vk_cmd_dispatch(p8_am1, 64, 8, 1);
         vk_cmd_barrier();
 
-        let p8_am2 = ink2_pipe(SHADER_INK2_ARGMAX_P2_B8, SHADER_INK2_ARGMAX_P2_B8_PTX, 2, 1);
+        let p8_am2 = ink2_pipe(SHADER_INK2_ARGMAX_P2_B8, SHADER_INK2_ARGMAX_P2_B8_PTX, SHADER_INK2_ARGMAX_P2_B8_HIP, 2, 1);
         vk_pipe_bind(p8_am2, [b8_pval, b8_pidx], [b8_out_tok]);
         vk_cmd_dispatch(p8_am2, 8, 1, 1);
         vk_cmd_end();
 
         // ---- Record Slot 2: DFlash-2 Context Commit (Taps_b8[0..n_acc-1] -> df2_K/V_cache) ----
         let c_df_qtap = bsl_u32_4(8 * 9216, 0, 0, 0);
-        let p_df_qtap = ink2_pipe(SHADER_INK2_QUANT_Q8_16, SHADER_INK2_QUANT_Q8_16_PTX, 2, 2);
+        let p_df_qtap = ink2_pipe(SHADER_INK2_QUANT_Q8_16, SHADER_INK2_QUANT_Q8_16_PTX, SHADER_INK2_QUANT_Q8_16_HIP, 2, 2);
         vk_pipe_bind(p_df_qtap, [b8_taps, c_df_qtap], [b8_taps_q8, b8_taps_d]);
 
         let c_df_qxn = bsl_u32_4(8 * 2304, 0, 0, 0);
-        let p_df_qxn = ink2_pipe(SHADER_INK2_QUANT_Q8_16, SHADER_INK2_QUANT_Q8_16_PTX, 2, 2);
+        let p_df_qxn = ink2_pipe(SHADER_INK2_QUANT_Q8_16, SHADER_INK2_QUANT_Q8_16_PTX, SHADER_INK2_QUANT_Q8_16_HIP, 2, 2);
         vk_pipe_bind(p_df_qxn, [df_xn, c_df_qxn], [df_x_q8, df_x_d]);
 
         let c_df_qz = bsl_u32_4(8 * 2304, 0, 0, 0);
-        let p_df_qz = ink2_pipe(SHADER_INK2_QUANT_Q8_16, SHADER_INK2_QUANT_Q8_16_PTX, 2, 2);
+        let p_df_qz = ink2_pipe(SHADER_INK2_QUANT_Q8_16, SHADER_INK2_QUANT_Q8_16_PTX, SHADER_INK2_QUANT_Q8_16_HIP, 2, 2);
         vk_pipe_bind(p_df_qz, [df_z, c_df_qz], [df_x_q8, df_x_d]);
 
         let c_df_qat = bsl_u32_4(8 * 4096, 0, 0, 0);
-        let p_df_qat = ink2_pipe(SHADER_INK2_QUANT_Q8_16, SHADER_INK2_QUANT_Q8_16_PTX, 2, 2);
+        let p_df_qat = ink2_pipe(SHADER_INK2_QUANT_Q8_16, SHADER_INK2_QUANT_Q8_16_PTX, SHADER_INK2_QUANT_Q8_16_HIP, 2, 2);
         vk_pipe_bind(p_df_qat, [df_att, c_df_qat], [df_att_q8, df_att_d]);
 
         let c_df_qmd = bsl_u32_4(8 * 6912, 0, 0, 0);
-        let p_df_qmd = ink2_pipe(SHADER_INK2_QUANT_Q8_16, SHADER_INK2_QUANT_Q8_16_PTX, 2, 2);
+        let p_df_qmd = ink2_pipe(SHADER_INK2_QUANT_Q8_16, SHADER_INK2_QUANT_Q8_16_PTX, SHADER_INK2_QUANT_Q8_16_HIP, 2, 2);
         vk_pipe_bind(p_df_qmd, [df_mid, c_df_qmd], [df_mid_q8, df_mid_d]);
 
         var p_df_k: i64[5] = [-1; 5];
         var p_df_v: i64[5] = [-1; 5];
         for dl in 0..5 {
             let ck = ink2_u32_7(1024, 2304, df2_k_w[dl], df2_k_s[dl], 0, 0, 1024);
-            p_df_k[dl] = ink2_pipe(SHADER_INK2_GEMM_Q8_B8, SHADER_INK2_GEMM_Q8_B8_PTX, 5, 1);
+            p_df_k[dl] = ink2_pipe(SHADER_INK2_GEMM_Q8_B8, SHADER_INK2_GEMM_Q8_B8_PTX, SHADER_INK2_GEMM_Q8_B8_HIP, 5, 1);
             vk_pipe_bind(p_df_k[dl], [df_x_q8, df_x_d, b_df2_q8, b_df2_sc, ck], [df_k]);
 
             let cv = ink2_u32_7(1024, 2304, df2_v_w[dl], df2_v_s[dl], 0, 0, 1024);
-            p_df_v[dl] = ink2_pipe(SHADER_INK2_GEMM_Q8_B8, SHADER_INK2_GEMM_Q8_B8_PTX, 5, 1);
+            p_df_v[dl] = ink2_pipe(SHADER_INK2_GEMM_Q8_B8, SHADER_INK2_GEMM_Q8_B8_PTX, SHADER_INK2_GEMM_Q8_B8_HIP, 5, 1);
             vk_pipe_bind(p_df_v[dl], [df_x_q8, df_x_d, b_df2_q8, b_df2_sc, cv], [df_v]);
         }
 
@@ -1384,13 +1387,13 @@ fn run_inkling2_gpu(
         vk_cmd_barrier();
 
         let c_df_fc = ink2_u32_7(2304, 9216, df2_fc_w, df2_fc_s, 0, 0, 2304);
-        let p_df_fc = ink2_pipe(SHADER_INK2_GEMM_Q8_B8, SHADER_INK2_GEMM_Q8_B8_PTX, 5, 1);
+        let p_df_fc = ink2_pipe(SHADER_INK2_GEMM_Q8_B8, SHADER_INK2_GEMM_Q8_B8_PTX, SHADER_INK2_GEMM_Q8_B8_HIP, 5, 1);
         vk_pipe_bind(p_df_fc, [b8_taps_q8, b8_taps_d, b_df2_q8, b_df2_sc, c_df_fc], [df_ctx_raw]);
         vk_cmd_dispatch(p_df_fc, 576, 1, 1);
         vk_cmd_barrier();
 
         let c_df_hn = bsl_u32_1(0);
-        let p_df_hn = ink2_pipe(SHADER_DF2_RMSNORM_B8, SHADER_DF2_RMSNORM_B8_PTX, 3, 1);
+        let p_df_hn = ink2_pipe(SHADER_DF2_RMSNORM_B8, SHADER_DF2_RMSNORM_B8_PTX, SHADER_DF2_RMSNORM_B8_HIP, 3, 1);
         vk_pipe_bind(p_df_hn, [df_ctx_raw, b_df2_norms, c_df_hn], [df_xn]);
         vk_cmd_dispatch(p_df_hn, 8, 1, 1);
         vk_cmd_barrier();
@@ -1403,7 +1406,7 @@ fn run_inkling2_gpu(
             vk_cmd_dispatch(p_df_v[dl], 256, 1, 1);
             vk_cmd_barrier();
             let c_ckv = bsl_u32_1(dl as u32);
-            let p_ckv = ink2_pipe(SHADER_DF2_CTX_KV_PREP, SHADER_DF2_CTX_KV_PREP_PTX, 5, 2);
+            let p_ckv = ink2_pipe(SHADER_DF2_CTX_KV_PREP, SHADER_DF2_CTX_KV_PREP_PTX, SHADER_DF2_CTX_KV_PREP_HIP, 5, 2);
             vk_pipe_bind(p_ckv, [df_k, df_v, b_df2_knorm, df_pos, c_ckv], [b_df2_k_cache, b_df2_v_cache]);
             vk_cmd_dispatch(p_ckv, 8, 8, 1);
             vk_cmd_barrier();
@@ -1411,19 +1414,19 @@ fn run_inkling2_gpu(
         vk_cmd_end();
 
         // ---- Record Slot 3: DFlash-2 5-Layer Block Diffusion Draft (1 anchor + 7 masks -> 7 draft tokens!) ----
-        let p_df_swi = ink2_pipe(SHADER_DF2_SWIGLU_B8, SHADER_DF2_SWIGLU_B8_PTX, 2, 1);
+        let p_df_swi = ink2_pipe(SHADER_DF2_SWIGLU_B8, SHADER_DF2_SWIGLU_B8_PTX, SHADER_DF2_SWIGLU_B8_HIP, 2, 1);
         vk_pipe_bind(p_df_swi, [df_gate, df_up], [df_mid]);
 
         vk_cmd_select(3);
         vk_cmd_begin_reusable();
 
-        let p_df_bi = ink2_pipe(SHADER_DF2_BLOCK_INIT, SHADER_DF2_BLOCK_INIT_PTX, 3, 1);
+        let p_df_bi = ink2_pipe(SHADER_DF2_BLOCK_INIT, SHADER_DF2_BLOCK_INIT_PTX, SHADER_DF2_BLOCK_INIT_HIP, 3, 1);
         vk_pipe_bind(p_df_bi, [df_anchor_emb, b_norms, b_df2_mask], [df_x]);
         vk_cmd_dispatch(p_df_bi, 8, 1, 1);
         vk_cmd_barrier();
 
         let c_df_n0 = bsl_u32_1((2 * C) as u32);
-        let p_df_n0 = ink2_pipe(SHADER_DF2_RMSNORM_B8, SHADER_DF2_RMSNORM_B8_PTX, 3, 1);
+        let p_df_n0 = ink2_pipe(SHADER_DF2_RMSNORM_B8, SHADER_DF2_RMSNORM_B8_PTX, SHADER_DF2_RMSNORM_B8_HIP, 3, 1);
         vk_pipe_bind(p_df_n0, [df_x, b_df2_norms, c_df_n0], [df_xn]);
         vk_cmd_dispatch(p_df_n0, 8, 1, 1);
         vk_cmd_barrier();
@@ -1433,13 +1436,13 @@ fn run_inkling2_gpu(
             vk_cmd_barrier();
 
             let c_ca = ink2_u32_7(576, 2304, df2_ca_w[dl], df2_ca_s[dl], 0, 0, 576);
-            let p_ca = ink2_pipe(SHADER_INK2_GEMM_Q8_B8, SHADER_INK2_GEMM_Q8_B8_PTX, 5, 1);
+            let p_ca = ink2_pipe(SHADER_INK2_GEMM_Q8_B8, SHADER_INK2_GEMM_Q8_B8_PTX, SHADER_INK2_GEMM_Q8_B8_HIP, 5, 1);
             vk_pipe_bind(p_ca, [df_x_q8, df_x_d, b_df2_q8, b_df2_sc, c_ca], [df_dyn]);
             vk_cmd_dispatch(p_ca, 144, 1, 1);
             vk_cmd_barrier();
 
             let c_pre1 = bsl_u32_1((dl * 2) as u32);
-            let p_pre1 = ink2_pipe(SHADER_DF2_CONV2_PRE_B8, SHADER_DF2_CONV2_PRE_B8_PTX, 4, 1);
+            let p_pre1 = ink2_pipe(SHADER_DF2_CONV2_PRE_B8, SHADER_DF2_CONV2_PRE_B8_PTX, SHADER_DF2_CONV2_PRE_B8_HIP, 4, 1);
             vk_pipe_bind(p_pre1, [df_xn, df_dyn, b_df2_base, c_pre1], [df_z]);
             vk_cmd_dispatch(p_pre1, 8, 1, 1);
             vk_cmd_barrier();
@@ -1448,7 +1451,7 @@ fn run_inkling2_gpu(
             vk_cmd_barrier();
 
             let c_dq = ink2_u32_7(4096, 2304, df2_q_w[dl], df2_q_s[dl], 0, 0, 4096);
-            let p_dq = ink2_pipe(SHADER_INK2_GEMM_Q8_B8, SHADER_INK2_GEMM_Q8_B8_PTX, 5, 1);
+            let p_dq = ink2_pipe(SHADER_INK2_GEMM_Q8_B8, SHADER_INK2_GEMM_Q8_B8_PTX, SHADER_INK2_GEMM_Q8_B8_HIP, 5, 1);
             vk_pipe_bind(p_dq, [df_x_q8, df_x_d, b_df2_q8, b_df2_sc, c_dq], [df_q]);
             vk_cmd_dispatch(p_dq, 1024, 1, 1);
             vk_cmd_dispatch(p_df_k[dl], 256, 1, 1);
@@ -1456,12 +1459,12 @@ fn run_inkling2_gpu(
             vk_cmd_barrier();
 
             let c_qkp = bsl_u32_1(dl as u32);
-            let p_qkp = ink2_pipe(SHADER_DF2_BLOCK_QK_PREP_B8, SHADER_DF2_BLOCK_QK_PREP_B8_PTX, 7, 3);
+            let p_qkp = ink2_pipe(SHADER_DF2_BLOCK_QK_PREP_B8, SHADER_DF2_BLOCK_QK_PREP_B8_PTX, SHADER_DF2_BLOCK_QK_PREP_B8_HIP, 7, 3);
             vk_pipe_bind(p_qkp, [df_q, df_k, df_v, b_df2_qnorm, b_df2_knorm, df_pos, c_qkp], [df_qr, b_df2_k_cache, b_df2_v_cache]);
             vk_cmd_dispatch(p_qkp, 8, 40, 1);
             vk_cmd_barrier();
 
-            let p_dat = ink2_pipe(SHADER_DF2_ATTN_B8, SHADER_DF2_ATTN_B8_PTX, 5, 1);
+            let p_dat = ink2_pipe(SHADER_DF2_ATTN_B8, SHADER_DF2_ATTN_B8_PTX, SHADER_DF2_ATTN_B8_HIP, 5, 1);
             vk_pipe_bind(p_dat, [df_qr, b_df2_k_cache, b_df2_v_cache, df_pos, c_qkp], [df_att]);
             vk_cmd_dispatch(p_dat, 32, 8, 1);
             vk_cmd_barrier();
@@ -1469,13 +1472,13 @@ fn run_inkling2_gpu(
             vk_cmd_dispatch(p_df_qat, 1024, 1, 1);
             vk_cmd_barrier();
             let c_do = ink2_u32_7(2304, 4096, df2_o_w[dl], df2_o_s[dl], 0, 0, 2304);
-            let p_do = ink2_pipe(SHADER_INK2_GEMM_Q8_B8, SHADER_INK2_GEMM_Q8_B8_PTX, 5, 1);
+            let p_do = ink2_pipe(SHADER_INK2_GEMM_Q8_B8, SHADER_INK2_GEMM_Q8_B8_PTX, SHADER_INK2_GEMM_Q8_B8_HIP, 5, 1);
             vk_pipe_bind(p_do, [df_att_q8, df_att_d, b_df2_q8, b_df2_sc, c_do], [df_o]);
             vk_cmd_dispatch(p_do, 576, 1, 1);
             vk_cmd_barrier();
 
             let c_post1 = bsl_u32_3((dl * 2) as u32, 1, (2 + dl * 2 + 1) as u32);
-            let p_post1 = ink2_pipe(SHADER_DF2_CONV2_POST_B8, SHADER_DF2_CONV2_POST_B8_PTX, 5, 2);
+            let p_post1 = ink2_pipe(SHADER_DF2_CONV2_POST_B8, SHADER_DF2_CONV2_POST_B8_PTX, SHADER_DF2_CONV2_POST_B8_HIP, 5, 2);
             vk_pipe_bind(p_post1, [df_o, df_dyn, b_df2_base, b_df2_norms, c_post1], [df_x, df_xn]);
             vk_cmd_dispatch(p_post1, 8, 1, 1);
             vk_cmd_barrier();
@@ -1483,13 +1486,13 @@ fn run_inkling2_gpu(
             vk_cmd_dispatch(p_df_qxn, 576, 1, 1);
             vk_cmd_barrier();
             let c_cf = ink2_u32_7(576, 2304, df2_cf_w[dl], df2_cf_s[dl], 0, 0, 576);
-            let p_cf = ink2_pipe(SHADER_INK2_GEMM_Q8_B8, SHADER_INK2_GEMM_Q8_B8_PTX, 5, 1);
+            let p_cf = ink2_pipe(SHADER_INK2_GEMM_Q8_B8, SHADER_INK2_GEMM_Q8_B8_PTX, SHADER_INK2_GEMM_Q8_B8_HIP, 5, 1);
             vk_pipe_bind(p_cf, [df_x_q8, df_x_d, b_df2_q8, b_df2_sc, c_cf], [df_dyn]);
             vk_cmd_dispatch(p_cf, 144, 1, 1);
             vk_cmd_barrier();
 
             let c_pre2 = bsl_u32_1((dl * 2 + 1) as u32);
-            let p_pre2 = ink2_pipe(SHADER_DF2_CONV2_PRE_B8, SHADER_DF2_CONV2_PRE_B8_PTX, 4, 1);
+            let p_pre2 = ink2_pipe(SHADER_DF2_CONV2_PRE_B8, SHADER_DF2_CONV2_PRE_B8_PTX, SHADER_DF2_CONV2_PRE_B8_HIP, 4, 1);
             vk_pipe_bind(p_pre2, [df_xn, df_dyn, b_df2_base, c_pre2], [df_z]);
             vk_cmd_dispatch(p_pre2, 8, 1, 1);
             vk_cmd_barrier();
@@ -1497,10 +1500,10 @@ fn run_inkling2_gpu(
             vk_cmd_dispatch(p_df_qz, 576, 1, 1);
             vk_cmd_barrier();
             let c_dg = ink2_u32_7(6912, 2304, df2_g_w[dl], df2_g_s[dl], 0, 0, 6912);
-            let p_dg = ink2_pipe(SHADER_INK2_GEMM_Q8_B8, SHADER_INK2_GEMM_Q8_B8_PTX, 5, 1);
+            let p_dg = ink2_pipe(SHADER_INK2_GEMM_Q8_B8, SHADER_INK2_GEMM_Q8_B8_PTX, SHADER_INK2_GEMM_Q8_B8_HIP, 5, 1);
             vk_pipe_bind(p_dg, [df_x_q8, df_x_d, b_df2_q8, b_df2_sc, c_dg], [df_gate]);
             let c_du = ink2_u32_7(6912, 2304, df2_u_w[dl], df2_u_s[dl], 0, 0, 6912);
-            let p_du = ink2_pipe(SHADER_INK2_GEMM_Q8_B8, SHADER_INK2_GEMM_Q8_B8_PTX, 5, 1);
+            let p_du = ink2_pipe(SHADER_INK2_GEMM_Q8_B8, SHADER_INK2_GEMM_Q8_B8_PTX, SHADER_INK2_GEMM_Q8_B8_HIP, 5, 1);
             vk_pipe_bind(p_du, [df_x_q8, df_x_d, b_df2_q8, b_df2_sc, c_du], [df_up]);
             vk_cmd_dispatch(p_dg, 1728, 1, 1);
             vk_cmd_dispatch(p_du, 1728, 1, 1);
@@ -1512,14 +1515,14 @@ fn run_inkling2_gpu(
             vk_cmd_dispatch(p_df_qmd, 1728, 1, 1);
             vk_cmd_barrier();
             let c_dd = ink2_u32_7(2304, 6912, df2_d_w[dl], df2_d_s[dl], 0, 0, 2304);
-            let p_dd = ink2_pipe(SHADER_INK2_GEMM_Q8_B8, SHADER_INK2_GEMM_Q8_B8_PTX, 5, 1);
+            let p_dd = ink2_pipe(SHADER_INK2_GEMM_Q8_B8, SHADER_INK2_GEMM_Q8_B8_PTX, SHADER_INK2_GEMM_Q8_B8_HIP, 5, 1);
             vk_pipe_bind(p_dd, [df_mid_q8, df_mid_d, b_df2_q8, b_df2_sc, c_dd], [df_o]);
             vk_cmd_dispatch(p_dd, 576, 1, 1);
             vk_cmd_barrier();
 
             let next_norm_idx: u32 = if dl < 4 { (2 + (dl + 1) * 2) as u32 } else { 1 }; // 1 = dflash2.norm!
             let c_post2 = bsl_u32_3((dl * 2 + 1) as u32, 1, next_norm_idx);
-            let p_post2 = ink2_pipe(SHADER_DF2_CONV2_POST_B8, SHADER_DF2_CONV2_POST_B8_PTX, 5, 2);
+            let p_post2 = ink2_pipe(SHADER_DF2_CONV2_POST_B8, SHADER_DF2_CONV2_POST_B8_PTX, SHADER_DF2_CONV2_POST_B8_HIP, 5, 2);
             vk_pipe_bind(p_post2, [df_o, df_dyn, b_df2_base, b_df2_norms, c_post2], [df_x, df_xn]);
             vk_cmd_dispatch(p_post2, 8, 1, 1);
             vk_cmd_barrier();
@@ -1528,7 +1531,7 @@ fn run_inkling2_gpu(
         // Draft LM Head (reuses target Q8_0 LM head + B=8 argmax!)
         vk_cmd_dispatch(p_df_qxn, 576, 1, 1);
         vk_cmd_barrier();
-        let p_df_lmh = ink2_pipe(SHADER_INK2_GEMM_Q8_B8, SHADER_INK2_GEMM_Q8_B8_PTX, 5, 1);
+        let p_df_lmh = ink2_pipe(SHADER_INK2_GEMM_Q8_B8, SHADER_INK2_GEMM_Q8_B8_PTX, SHADER_INK2_GEMM_Q8_B8_HIP, 5, 1);
         vk_pipe_bind(p_df_lmh, [df_x_q8, df_x_d, b_lm_q8, b_lm_sc, c8_lmh], [b8_logits]);
         vk_cmd_dispatch(p_df_lmh, ((V + 3) / 4) as u32, 1, 1);
         vk_cmd_barrier();
@@ -1854,23 +1857,23 @@ fn run_inkling2_gpu(
 
     // Reusable Q8_1 group-16 quantizer pipelines
     let c_qx1 = bsl_u32_4(2304, 0, 0, 0);
-    let p_q_xq1 = ink2_pipe(SHADER_INK2_QUANT_Q8_16, SHADER_INK2_QUANT_Q8_16_PTX, 2, 2);
+    let p_q_xq1 = ink2_pipe(SHADER_INK2_QUANT_Q8_16, SHADER_INK2_QUANT_Q8_16_PTX, SHADER_INK2_QUANT_Q8_16_HIP, 2, 2);
     vk_pipe_bind(p_q_xq1, [b_xq, c_qx1], [b_xq_q8, b_xq_d]);
 
     let c_qx3 = bsl_u32_4(6912, 0, 0, 0);
-    let p_q_xq3 = ink2_pipe(SHADER_INK2_QUANT_Q8_16, SHADER_INK2_QUANT_Q8_16_PTX, 2, 2);
+    let p_q_xq3 = ink2_pipe(SHADER_INK2_QUANT_Q8_16, SHADER_INK2_QUANT_Q8_16_PTX, SHADER_INK2_QUANT_Q8_16_HIP, 2, 2);
     vk_pipe_bind(p_q_xq3, [b_xq, c_qx3], [b_xq_q8, b_xq_d]);
 
     let c_qat = bsl_u32_4(3072, 0, 0, 0);
-    let p_q_att = ink2_pipe(SHADER_INK2_QUANT_Q8_16, SHADER_INK2_QUANT_Q8_16_PTX, 2, 2);
+    let p_q_att = ink2_pipe(SHADER_INK2_QUANT_Q8_16, SHADER_INK2_QUANT_Q8_16_PTX, SHADER_INK2_QUANT_Q8_16_HIP, 2, 2);
     vk_pipe_bind(p_q_att, [b_att_out, c_qat], [b_att_q8_act, b_att_d_act]);
 
     let c_qfn = bsl_u32_4(2304, 0, 0, 0);
-    let p_q_ffn = ink2_pipe(SHADER_INK2_QUANT_Q8_16, SHADER_INK2_QUANT_Q8_16_PTX, 2, 2);
+    let p_q_ffn = ink2_pipe(SHADER_INK2_QUANT_Q8_16, SHADER_INK2_QUANT_Q8_16_PTX, SHADER_INK2_QUANT_Q8_16_HIP, 2, 2);
     vk_pipe_bind(p_q_ffn, [b_ffn_in, c_qfn], [b_ffn_q8, b_ffn_d]);
 
     let c_qmd = bsl_u32_4(9216, 0, 0, 0);
-    let p_q_mid = ink2_pipe(SHADER_INK2_QUANT_Q8_16, SHADER_INK2_QUANT_Q8_16_PTX, 2, 2);
+    let p_q_mid = ink2_pipe(SHADER_INK2_QUANT_Q8_16, SHADER_INK2_QUANT_Q8_16_PTX, SHADER_INK2_QUANT_Q8_16_HIP, 2, 2);
     vk_pipe_bind(p_q_mid, [b_moe_mid, c_qmd], [b_mid_q8, b_mid_d]);
 
     // 7. Pre-record the full 48-visit forward pass + LM head + argmax into Vulkan Command Buffer Slot 0!
@@ -1879,7 +1882,7 @@ fn run_inkling2_gpu(
 
     // Embed RMSNorm -> States[0] (X0)
     let c_emb_norm = bsl_u32_2(0, 0);
-    let p_emb_norm = ink2_pipe(SHADER_INK2_RMSNORM, SHADER_INK2_RMSNORM_PTX, 3, 1);
+    let p_emb_norm = ink2_pipe(SHADER_INK2_RMSNORM, SHADER_INK2_RMSNORM_PTX, SHADER_INK2_RMSNORM_HIP, 3, 1);
     vk_pipe_bind(p_emb_norm, [b_emb_in, b_norms, c_emb_norm], [b_states]);
     vk_cmd_dispatch(p_emb_norm, 1, 1, 1);
     vk_cmd_barrier();
@@ -1906,29 +1909,29 @@ fn run_inkling2_gpu(
         let full = ink2_is_full_layer(l);
         let kv_rows: u32 = if full { 1056 } else { 1024 };
         let cl_cfg = bsl_u32_1(l as u32);
-        p_router[l] = ink2_pipe(SHADER_INK2_ROUTER_TOP8, SHADER_INK2_ROUTER_TOP8_PTX, 4, 2);
+        p_router[l] = ink2_pipe(SHADER_INK2_ROUTER_TOP8, SHADER_INK2_ROUTER_TOP8_PTX, SHADER_INK2_ROUTER_TOP8_HIP, 4, 2);
         vk_pipe_bind(p_router[l], [b_ffn_in, b_router, b_bias, cl_cfg], [b_top_ids, b_top_w]);
-        p_moe_gu[l] = ink2_pipe(SHADER_INK2_MOE_NVFP4_GU, SHADER_INK2_MOE_NVFP4_GU_PTX, 13, 1);
+        p_moe_gu[l] = ink2_pipe(SHADER_INK2_MOE_NVFP4_GU, SHADER_INK2_MOE_NVFP4_GU_PTX, SHADER_INK2_MOE_NVFP4_GU_HIP, 13, 1);
         vk_pipe_bind(p_moe_gu[l], [b_ffn_q8, b_ffn_d, b_top_ids, b_slot_map, bank_bufs[0], bank_bufs[1], bank_bufs[2], bank_bufs[3], bank_bufs[4], bank_bufs[5], b_ue4m3, b_pair_lut, cl_cfg], [b_moe_mid]);
-        p_moe_dn[l] = ink2_pipe(SHADER_INK2_MOE_NVFP4_DN, SHADER_INK2_MOE_NVFP4_DN_PTX, 14, 1);
+        p_moe_dn[l] = ink2_pipe(SHADER_INK2_MOE_NVFP4_DN, SHADER_INK2_MOE_NVFP4_DN_PTX, SHADER_INK2_MOE_NVFP4_DN_HIP, 14, 1);
         vk_pipe_bind(p_moe_dn[l], [b_mid_q8, b_mid_d, b_top_ids, b_top_w, b_slot_map, bank_bufs[0], bank_bufs[1], bank_bufs[2], bank_bufs[3], bank_bufs[4], bank_bufs[5], b_ue4m3, b_pair_lut, cl_cfg], [b_moe_out]);
 
         let c_pq = ink2_u32_6(6552, 2304, l_qw[l], l_qs[l], 0, 0);
-        p_pq_l[l] = ink2_pipe(SHADER_INK2_GEMV_Q8, SHADER_INK2_GEMV_Q8_PTX, 5, 1);
+        p_pq_l[l] = ink2_pipe(SHADER_INK2_GEMV_Q8, SHADER_INK2_GEMV_Q8_PTX, SHADER_INK2_GEMV_Q8_HIP, 5, 1);
         vk_pipe_bind(p_pq_l[l], [b_xq_q8, b_xq_d, b_att_q8, b_att_sc, c_pq], [b_y_proj]);
 
         let c_po = ink2_u32_6(2304, 3072, l_ow[l], l_os[l], 0, 0);
-        p_po_l[l] = ink2_pipe(SHADER_INK2_GEMV_Q8, SHADER_INK2_GEMV_Q8_PTX, 5, 1);
+        p_po_l[l] = ink2_pipe(SHADER_INK2_GEMV_Q8, SHADER_INK2_GEMV_Q8_PTX, SHADER_INK2_GEMV_Q8_HIP, 5, 1);
         vk_pipe_bind(p_po_l[l], [b_att_q8_act, b_att_d_act, b_att_q8, b_att_sc, c_po], [b_o_out]);
 
         let xk0: u32 = if full { 576 } else { 0 };
         let xv0: u32 = if full { 1152 } else { 0 };
         let c_pk0 = ink2_u32_6(kv_rows, 2304, l_kw[l], l_ks[l], xk0, 6552);
-        p_pk_p0[l] = ink2_pipe(SHADER_INK2_GEMV_Q8, SHADER_INK2_GEMV_Q8_PTX, 5, 1);
+        p_pk_p0[l] = ink2_pipe(SHADER_INK2_GEMV_Q8, SHADER_INK2_GEMV_Q8_PTX, SHADER_INK2_GEMV_Q8_HIP, 5, 1);
         vk_pipe_bind(p_pk_p0[l], [b_xq_q8, b_xq_d, b_att_q8, b_att_sc, c_pk0], [b_y_proj]);
 
         let c_pv0 = ink2_u32_6(kv_rows, 2304, l_vw[l], l_vs[l], xv0, 7608);
-        p_pv_p0[l] = ink2_pipe(SHADER_INK2_GEMV_Q8, SHADER_INK2_GEMV_Q8_PTX, 5, 1);
+        p_pv_p0[l] = ink2_pipe(SHADER_INK2_GEMV_Q8, SHADER_INK2_GEMV_Q8_PTX, SHADER_INK2_GEMV_Q8_HIP, 5, 1);
         vk_pipe_bind(p_pv_p0[l], [b_xq_q8, b_xq_d, b_att_q8, b_att_sc, c_pv0], [b_y_proj]);
 
         if l >= 6 && l < 18 {
@@ -1938,10 +1941,10 @@ fn run_inkling2_gpu(
                 p_pv_pm[cl] = p_pv_p0[l];
             } else {
                 let c_pkm = ink2_u32_6(kv_rows, 2304, l_kw[l], l_ks[l], 576, 6552);
-                p_pk_pm[cl] = ink2_pipe(SHADER_INK2_GEMV_Q8, SHADER_INK2_GEMV_Q8_PTX, 5, 1);
+                p_pk_pm[cl] = ink2_pipe(SHADER_INK2_GEMV_Q8, SHADER_INK2_GEMV_Q8_PTX, SHADER_INK2_GEMV_Q8_HIP, 5, 1);
                 vk_pipe_bind(p_pk_pm[cl], [b_xq_q8, b_xq_d, b_att_q8, b_att_sc, c_pkm], [b_y_proj]);
                 let c_pvm = ink2_u32_6(kv_rows, 2304, l_vw[l], l_vs[l], 1152, 7608);
-                p_pv_pm[cl] = ink2_pipe(SHADER_INK2_GEMV_Q8, SHADER_INK2_GEMV_Q8_PTX, 5, 1);
+                p_pv_pm[cl] = ink2_pipe(SHADER_INK2_GEMV_Q8, SHADER_INK2_GEMV_Q8_PTX, SHADER_INK2_GEMV_Q8_HIP, 5, 1);
                 vk_pipe_bind(p_pv_pm[cl], [b_xq_q8, b_xq_d, b_att_q8, b_att_sc, c_pvm], [b_y_proj]);
             }
         }
@@ -1962,25 +1965,25 @@ fn run_inkling2_gpu(
             let dslot: u32 = if s < 3 && full { s as u32 } else { 0 };
             let mslot: u32 = ci as u32;
             let c_cp = bsl_u32_2(dslot, mslot);
-            p_cp_c[ci] = ink2_pipe(SHADER_INK2_CTRL_PAIR_NORM, SHADER_INK2_CTRL_PAIR_NORM_PTX, 3, 1);
+            p_cp_c[ci] = ink2_pipe(SHADER_INK2_CTRL_PAIR_NORM, SHADER_INK2_CTRL_PAIR_NORM_PTX, SHADER_INK2_CTRL_PAIR_NORM_HIP, 3, 1);
             vk_pipe_bind(p_cp_c[ci], [b_mix, b_loop_msgs, c_cp], [b_ctrl_pair]);
 
             let c_dn = bsl_u32_5(64, 4608, c_down[ci], 0, 0);
-            p_dn_c[ci] = ink2_pipe(SHADER_INK2_GEMV_F16, SHADER_INK2_GEMV_F16_PTX, 3, 1);
+            p_dn_c[ci] = ink2_pipe(SHADER_INK2_GEMV_F16, SHADER_INK2_GEMV_F16_PTX, SHADER_INK2_GEMV_F16_HIP, 3, 1);
             vk_pipe_bind(p_dn_c[ci], [b_ctrl_pair, b_ctrl_f16, c_dn], [b_ctrl_z]);
 
             let c_gn = bsl_u32_5(2304, 64, c_gain[ci], 0, 0);
-            p_gn_c[ci] = ink2_pipe(SHADER_INK2_GEMV_F16, SHADER_INK2_GEMV_F16_PTX, 3, 1);
+            p_gn_c[ci] = ink2_pipe(SHADER_INK2_GEMV_F16, SHADER_INK2_GEMV_F16_PTX, SHADER_INK2_GEMV_F16_HIP, 3, 1);
             vk_pipe_bind(p_gn_c[ci], [b_ctrl_z, b_ctrl_f16, c_gn], [b_ctrl_gain]);
 
             let c_fg = bsl_u32_5(2304, 64, c_fget[ci], 0, 0);
-            p_fg_c[ci] = ink2_pipe(SHADER_INK2_GEMV_F16, SHADER_INK2_GEMV_F16_PTX, 3, 1);
+            p_fg_c[ci] = ink2_pipe(SHADER_INK2_GEMV_F16, SHADER_INK2_GEMV_F16_PTX, SHADER_INK2_GEMV_F16_HIP, 3, 1);
             vk_pipe_bind(p_fg_c[ci], [b_ctrl_z, b_ctrl_f16, c_fg], [b_ctrl_forget]);
 
             let out_s: u32 = if s < 3 { s as u32 } else { 0 };
             let out_buf: i64 = if s < 3 { b_xq } else { b_ffn_in };
             let c_cb = bsl_u32_4(dslot, mslot, n_att_idx + (s as u32), out_s);
-            p_cb_c[ci] = ink2_pipe(SHADER_INK2_CTRL_BLEND_NORM, SHADER_INK2_CTRL_BLEND_NORM_PTX, 6, 1);
+            p_cb_c[ci] = ink2_pipe(SHADER_INK2_CTRL_BLEND_NORM, SHADER_INK2_CTRL_BLEND_NORM_PTX, SHADER_INK2_CTRL_BLEND_NORM_HIP, 6, 1);
             vk_pipe_bind(p_cb_c[ci], [b_mix, b_loop_msgs, b_ctrl_gain, b_ctrl_forget, b_norms, c_cb], [out_buf]);
         }
     }
@@ -2003,7 +2006,7 @@ fn run_inkling2_gpu(
                 let mid_prev: u32 = if ((pass - 1) % 2) != 0 { 3 } else { 2 }; // I12b : I12a
                 let bank_out: u32 = 4;
                 let c_lm = ink2_u32_11(2, 48, mid_prev, bank_out, 0, 0, 0, q_loop_base as u32, 0, 0, 0);
-                let p_lm = ink2_pipe(SHADER_INK2_MIX_NORM, SHADER_INK2_MIX_NORM_PTX, 4, 1);
+                let p_lm = ink2_pipe(SHADER_INK2_MIX_NORM, SHADER_INK2_MIX_NORM_PTX, SHADER_INK2_MIX_NORM_HIP, 4, 1);
                 vk_pipe_bind(p_lm, [b_states, b_queries, b_norms, c_lm], [b_loop_msgs]);
                 vk_cmd_dispatch(p_lm, 48, 1, 1);
                 vk_cmd_barrier();
@@ -2034,13 +2037,13 @@ fn run_inkling2_gpu(
 
         if !has_msgs {
             let c_am = ink2_u32_11(an, nq, aslots[0], aslots[1], aslots[2], aslots[3], aslots[4], q_att_idx, n_att_idx, 1, 0);
-            let p_am = ink2_pipe(SHADER_INK2_MIX_NORM, SHADER_INK2_MIX_NORM_PTX, 4, 1);
+            let p_am = ink2_pipe(SHADER_INK2_MIX_NORM, SHADER_INK2_MIX_NORM_PTX, SHADER_INK2_MIX_NORM_HIP, 4, 1);
             vk_pipe_bind(p_am, [b_states, b_queries, b_norms, c_am], [b_xq]);
             vk_cmd_dispatch(p_am, nq, 1, 1);
             vk_cmd_barrier();
         } else {
             let c_am = ink2_u32_11(an, nq, aslots[0], aslots[1], aslots[2], aslots[3], aslots[4], q_att_idx, n_att_idx, 0, 0);
-            let p_am = ink2_pipe(SHADER_INK2_MIX_NORM, SHADER_INK2_MIX_NORM_PTX, 4, 1);
+            let p_am = ink2_pipe(SHADER_INK2_MIX_NORM, SHADER_INK2_MIX_NORM_PTX, SHADER_INK2_MIX_NORM_HIP, 4, 1);
             vk_pipe_bind(p_am, [b_states, b_queries, b_norms, c_am], [b_mix]);
             vk_cmd_dispatch(p_am, nq, 1, 1);
             vk_cmd_barrier();
@@ -2081,7 +2084,7 @@ fn run_inkling2_gpu(
         // Attention Prep (ShortConv K/V, clip Q/K/Rel, write KV cache + conv rings)
         let is_full_u: u32 = if full { 1 } else { 0 };
         let c_ap = bsl_u32_5(l as u32, v as u32, is_full_u, visit_kv_cap[v], visit_kv_base[v]);
-        let p_ap = ink2_pipe(SHADER_INK2_ATTN_PREP, SHADER_INK2_ATTN_PREP_PTX, 7, 7);
+        let p_ap = ink2_pipe(SHADER_INK2_ATTN_PREP, SHADER_INK2_ATTN_PREP_PTX, SHADER_INK2_ATTN_PREP_HIP, 7, 7);
         vk_pipe_bind(p_ap, [b_y_proj, b_k_conv, b_v_conv, b_q_clip, b_r_clip, b_pos, c_ap],
                            [b_k_ring, b_v_ring, b_k_cache, b_v_cache, b_q_out, b_r_out, b_sink_out]);
         vk_cmd_dispatch(p_ap, 8, 1, 1);
@@ -2089,7 +2092,7 @@ fn run_inkling2_gpu(
 
         // Attention Decode (24 heads, SWA/Full, Rel bias, Sink, Output Gate)
         let c_ad = bsl_u32_4(l as u32, is_full_u, visit_kv_cap[v], visit_kv_base[v]);
-        let p_ad = ink2_pipe(SHADER_INK2_ATTN_DECODE, SHADER_INK2_ATTN_DECODE_PTX, 9, 1);
+        let p_ad = ink2_pipe(SHADER_INK2_ATTN_DECODE, SHADER_INK2_ATTN_DECODE_PTX, SHADER_INK2_ATTN_DECODE_HIP, 9, 1);
         vk_pipe_bind(p_ad, [b_q_out, b_r_out, b_sink_out, b_y_proj, b_rel_tbl, b_k_cache, b_v_cache, b_pos, c_ad], [b_att_out]);
         vk_cmd_dispatch(p_ad, 24, 1, 1);
         vk_cmd_barrier();
@@ -2103,7 +2106,7 @@ fn run_inkling2_gpu(
         // Post-Attention 4-tap ShortConv + Residual -> States[8] (Resid)
         let add_m: u32 = if boundary { 0 } else { 1 };
         let c_pc1 = ink2_u32_6(l as u32, v as u32, add_m, hid, 1, 8);
-        let p_pc1 = ink2_pipe(SHADER_INK2_POST_CONV, SHADER_INK2_POST_CONV_PTX, 4, 3);
+        let p_pc1 = ink2_pipe(SHADER_INK2_POST_CONV, SHADER_INK2_POST_CONV_PTX, SHADER_INK2_POST_CONV_HIP, 4, 3);
         vk_pipe_bind(p_pc1, [b_o_out, b_att_pc, b_pos, c_pc1], [b_a_ring, b_states, b_resid_dummy]);
         vk_cmd_dispatch(p_pc1, 9, 1, 1);
         vk_cmd_barrier();
@@ -2120,13 +2123,13 @@ fn run_inkling2_gpu(
 
         if !has_msgs {
             let c_fm = ink2_u32_11(fn_cnt as u32, 1, fslots[0], fslots[1], fslots[2], fslots[3], fslots[4], q_ffn_idx, n_ffn_idx, 1, 0);
-            let p_fm = ink2_pipe(SHADER_INK2_MIX_NORM, SHADER_INK2_MIX_NORM_PTX, 4, 1);
+            let p_fm = ink2_pipe(SHADER_INK2_MIX_NORM, SHADER_INK2_MIX_NORM_PTX, SHADER_INK2_MIX_NORM_HIP, 4, 1);
             vk_pipe_bind(p_fm, [b_states, b_queries, b_norms, c_fm], [b_ffn_in]);
             vk_cmd_dispatch(p_fm, 1, 1, 1);
             vk_cmd_barrier();
         } else {
             let c_fm = ink2_u32_11(fn_cnt as u32, 1, fslots[0], fslots[1], fslots[2], fslots[3], fslots[4], q_ffn_idx, n_ffn_idx, 0, 0);
-            let p_fm = ink2_pipe(SHADER_INK2_MIX_NORM, SHADER_INK2_MIX_NORM_PTX, 4, 1);
+            let p_fm = ink2_pipe(SHADER_INK2_MIX_NORM, SHADER_INK2_MIX_NORM_PTX, SHADER_INK2_MIX_NORM_HIP, 4, 1);
             vk_pipe_bind(p_fm, [b_states, b_queries, b_norms, c_fm], [b_mix]);
             vk_cmd_dispatch(p_fm, 1, 1, 1);
             vk_cmd_barrier();
@@ -2157,7 +2160,7 @@ fn run_inkling2_gpu(
 
         // Post-FFN 4-tap ShortConv + Resid (States[8]) -> States[out_slot]
         let c_pc2 = ink2_u32_6(l as u32, v as u32, 1, 8, 1, out_slot);
-        let p_pc2 = ink2_pipe(SHADER_INK2_POST_CONV, SHADER_INK2_POST_CONV_PTX, 4, 3);
+        let p_pc2 = ink2_pipe(SHADER_INK2_POST_CONV, SHADER_INK2_POST_CONV_PTX, SHADER_INK2_POST_CONV_HIP, 4, 3);
         vk_pipe_bind(p_pc2, [b_moe_out, b_ffn_pc, b_pos, c_pc2], [b_f_ring, b_states, b_resid_dummy]);
         vk_cmd_dispatch(p_pc2, 9, 1, 1);
         vk_cmd_barrier();
@@ -2179,7 +2182,7 @@ fn run_inkling2_gpu(
     for i in 0..n_blocks { hslots[i] = blocks[i]; }
     hslots[n_blocks] = hid;
     let c_hm = ink2_u32_11((n_blocks + 1) as u32, 1, hslots[0], hslots[1], hslots[2], hslots[3], hslots[4], 0, 1, 1, 0);
-    let p_hm = ink2_pipe(SHADER_INK2_MIX_NORM, SHADER_INK2_MIX_NORM_PTX, 4, 1);
+    let p_hm = ink2_pipe(SHADER_INK2_MIX_NORM, SHADER_INK2_MIX_NORM_PTX, SHADER_INK2_MIX_NORM_HIP, 4, 1);
     vk_pipe_bind(p_hm, [b_states, b_queries, b_norms, c_hm], [b_ffn_in]);
     vk_cmd_dispatch(p_hm, 1, 1, 1);
     vk_cmd_barrier();
@@ -2188,19 +2191,19 @@ fn run_inkling2_gpu(
     vk_cmd_dispatch(p_q_ffn, 72, 1, 1);
     vk_cmd_barrier();
     let c_lmh = ink2_u32_6(V as u32, 2304, 0, 0, 0, 0);
-    let p_lmh = ink2_pipe(SHADER_INK2_GEMV_Q8, SHADER_INK2_GEMV_Q8_PTX, 5, 1);
+    let p_lmh = ink2_pipe(SHADER_INK2_GEMV_Q8, SHADER_INK2_GEMV_Q8_PTX, SHADER_INK2_GEMV_Q8_HIP, 5, 1);
     vk_pipe_bind(p_lmh, [b_ffn_q8, b_ffn_d, b_lm_q8, b_lm_sc, c_lmh], [b_logits]);
     vk_cmd_dispatch(p_lmh, ((V + 3) / 4) as u32, 1, 1);
     vk_cmd_barrier();
 
     // Argmax P1 + P2
     let c_am1 = bsl_u32_1(V as u32);
-    let p_am1 = ink2_pipe(SHADER_INK2_ARGMAX_P1, SHADER_INK2_ARGMAX_P1_PTX, 2, 2);
+    let p_am1 = ink2_pipe(SHADER_INK2_ARGMAX_P1, SHADER_INK2_ARGMAX_P1_PTX, SHADER_INK2_ARGMAX_P1_HIP, 2, 2);
     vk_pipe_bind(p_am1, [b_logits, c_am1], [b_pval, b_pidx]);
     vk_cmd_dispatch(p_am1, 64, 1, 1);
     vk_cmd_barrier();
 
-    let p_am2 = ink2_pipe(SHADER_INK2_ARGMAX_P2, SHADER_INK2_ARGMAX_P2_PTX, 2, 1);
+    let p_am2 = ink2_pipe(SHADER_INK2_ARGMAX_P2, SHADER_INK2_ARGMAX_P2_PTX, SHADER_INK2_ARGMAX_P2_HIP, 2, 1);
     vk_pipe_bind(p_am2, [b_pval, b_pidx], [b_out_tok]);
     vk_cmd_dispatch(p_am2, 1, 1, 1);
     vk_cmd_end();

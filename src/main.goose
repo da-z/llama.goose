@@ -28,10 +28,15 @@ import honk from "da-z/honk@v0.4.1";
 import llama_core from "../core";
 import vk_compute from "da-z/goose-gpu@v0.1.0";
 import llama_shaders from "../gpu";
+import llama_ptx from "../gpu/llama_ptx";
+import llama_hip from "../gpu/llama_hip";
 import puli_shaders from "../gpu/puli";
 import inkling2_shaders from "../gpu/inkling2";
 import inkling2_b8_shaders from "../gpu/inkling2_b8";
 import inkling2_fp4_ptx from "../gpu/inkling2_fp4_ptx";
+import inkling2_hip from "../gpu/inkling2_hip";
+import inkling2_b8_hip from "../gpu/inkling2_b8_hip";
+import ink2_df2_hip from "../gpu/ink2_df2_hip";
 import ink2_df2_shaders from "../gpu/ink2_df2";
 import pups_shaders from "../gpu/pups";
 import pups_b8_shaders from "../gpu/pups_b8";
@@ -660,12 +665,16 @@ fn upload_gguf_q4k_3(raw: const u8[:], gm: const GgufModel&, t1: i64, t2: i64, t
     return b;
 }
 
+fn lg_pipe(vk_s: const u8[:], cu_s: const u8[:], hip_s: const u8[:], n_ro: i64, n_rw: i64) -> i64 {
+    return vk_pipe_create(if vk_is_cuda() != 0 { cu_s } else if vk_is_hip() != 0 { hip_s } else { vk_s }, n_ro, n_rw);
+}
+
 fn run_gpu_backend(
     w: const CpuWeights&, raw: const u8[:], gm: const GgufModel&,
     cossin: const f32[:], prompt: const u32[:], n_gen: i64, max_seq: i64, do_profile: bool,
     serve_port: i64, is_st: bool
 ) {
-    if vk_init() != 0 {
+    if vk_init_cuda() != 0 {
         print("llama.goose: vk_init failed");
         return;
     }
@@ -775,29 +784,29 @@ fn run_gpu_backend(
     var p_embed: i64 = -1;
     var p_pf_embed: i64 = -1;
     if emb_kt == 12 {
-        p_embed = vk_pipe_create(SHADER_LLAMA_EMBED_Q4K, 2, 1);
+        p_embed = lg_pipe(SHADER_LLAMA_EMBED_Q4K, SHADER_LLAMA_EMBED_Q4K_PTX, SHADER_LLAMA_EMBED_Q4K_HIP, 2, 1);
         vk_pipe_bind(p_embed, [b_embed_k, b_tok_cfg], [b_x]);
-        p_pf_embed = vk_pipe_create(SHADER_LLAMA_EMBED_Q4K_B, 4, 1);
+        p_pf_embed = lg_pipe(SHADER_LLAMA_EMBED_Q4K_B, SHADER_LLAMA_EMBED_Q4K_B_PTX, SHADER_LLAMA_EMBED_Q4K_B_HIP, 4, 1);
         vk_pipe_bind(p_pf_embed, [b_embed_k, b_pf_toks, c_C, b_pf_bcfg], [b_x_b]);
     } else if emb_kt == 14 {
-        p_embed = vk_pipe_create(SHADER_LLAMA_EMBED_Q6K, 2, 1);
+        p_embed = lg_pipe(SHADER_LLAMA_EMBED_Q6K, SHADER_LLAMA_EMBED_Q6K_PTX, SHADER_LLAMA_EMBED_Q6K_HIP, 2, 1);
         vk_pipe_bind(p_embed, [b_embed_k, b_tok_cfg], [b_x]);
-        p_pf_embed = vk_pipe_create(SHADER_LLAMA_EMBED_Q6K_B, 4, 1);
+        p_pf_embed = lg_pipe(SHADER_LLAMA_EMBED_Q6K_B, SHADER_LLAMA_EMBED_Q6K_B_PTX, SHADER_LLAMA_EMBED_Q6K_B_HIP, 4, 1);
         vk_pipe_bind(p_pf_embed, [b_embed_k, b_pf_toks, c_C, b_pf_bcfg], [b_x_b]);
     } else {
-        p_embed = vk_pipe_create(SHADER_LLAMA_EMBED_Q4, 3, 1);
+        p_embed = lg_pipe(SHADER_LLAMA_EMBED_Q4, SHADER_LLAMA_EMBED_Q4_PTX, SHADER_LLAMA_EMBED_Q4_HIP, 3, 1);
         vk_pipe_bind(p_embed, [b_embed_q4, b_embed_sc, b_tok_cfg], [b_x]);
-        p_pf_embed = vk_pipe_create(SHADER_LLAMA_EMBED_Q4_B, 5, 1);
+        p_pf_embed = lg_pipe(SHADER_LLAMA_EMBED_Q4_B, SHADER_LLAMA_EMBED_Q4_B_PTX, SHADER_LLAMA_EMBED_Q4_B_HIP, 5, 1);
         vk_pipe_bind(p_pf_embed, [b_embed_q4, b_embed_sc, b_pf_toks, c_C, b_pf_bcfg], [b_x_b]);
     }
 
     let c_swi = upload_u32_1(H_ff as u32);
-    let p_swiglu = vk_pipe_create(SHADER_LLAMA_SWIGLU_Q8, 2, 2);
+    let p_swiglu = lg_pipe(SHADER_LLAMA_SWIGLU_Q8, SHADER_LLAMA_SWIGLU_Q8_PTX, SHADER_LLAMA_SWIGLU_Q8_HIP, 2, 2);
     vk_pipe_bind(p_swiglu, [b_gu, c_swi], [b_h_q8, b_h_db]);
 
-    let p_pf_swiglu = vk_pipe_create(SHADER_LLAMA_SWIGLU_B, 3, 1);
+    let p_pf_swiglu = lg_pipe(SHADER_LLAMA_SWIGLU_B, SHADER_LLAMA_SWIGLU_B_PTX, SHADER_LLAMA_SWIGLU_B_HIP, 3, 1);
     vk_pipe_bind(p_pf_swiglu, [b_gu_b, c_swi, b_pf_bcfg], [b_h_b]);
-    let p_pf_copy = vk_pipe_create(SHADER_LLAMA_COPY_LAST_ROW, 3, 1);
+    let p_pf_copy = lg_pipe(SHADER_LLAMA_COPY_LAST_ROW, SHADER_LLAMA_COPY_LAST_ROW_PTX, SHADER_LLAMA_COPY_LAST_ROW_HIP, 3, 1);
     vk_pipe_bind(p_pf_copy, [b_x_b, c_C, b_pf_bcfg], [b_x]);
 
     var p_natt: i64[>..] = []; p_natt.resize(w.n_layers, 0);
@@ -838,7 +847,7 @@ fn run_gpu_backend(
         let c_att = upload_u32_5(lu, H as u32, KV_H as u32, d_h as u32, max_seq as u32);
         let c_nf = upload_u32_2(C as u32, lu * (C as u32));
 
-        p_natt[l] = vk_pipe_create(SHADER_LLAMA_RMSNORM_Q8, 4, 2);
+        p_natt[l] = lg_pipe(SHADER_LLAMA_RMSNORM_Q8, SHADER_LLAMA_RMSNORM_Q8_PTX, SHADER_LLAMA_RMSNORM_Q8_HIP, 4, 2);
         vk_pipe_bind(p_natt[l], [b_x, b_norm_att, b_eps, c_na], [b_x_q8, b_x_db]);
 
         // Detect per-layer native Q4_K / Q6_K tensors
@@ -874,7 +883,7 @@ fn run_gpu_backend(
             b_qk_nat = upload_gguf_q4k_3(raw, gm, tid_q, tid_k, tid_v);
             c_qkv_nat = upload_u32_5(C as u32, w.qkv_n as u32, 0, 0, 0);
             c_pf_qkv_nat = upload_u32_6(C as u32, w.qkv_n as u32, 0, 0, 0, w.qkv_n as u32);
-            p_qkv[l] = vk_pipe_create(SHADER_LLAMA_GEMV_Q4K_DP4A, 5, 1);
+            p_qkv[l] = lg_pipe(SHADER_LLAMA_GEMV_Q4K_DP4A, SHADER_LLAMA_GEMV_Q4K_DP4A_PTX, SHADER_LLAMA_GEMV_Q4K_DP4A_HIP, 5, 1);
             vk_pipe_bind(p_qkv[l], [b_x_q8, b_x_db, b_qk_nat, b_x, c_qkv_nat], [b_qkv]);
             wgs_qkv[l] = (w.qkv_n + 7) / 8;
             pf_qkv_n[l] = w.qkv_n;
@@ -887,9 +896,9 @@ fn run_gpu_backend(
             c_pf_qkv_nat = upload_u32_6(C as u32, qk_n as u32, 0, 0, 0, w.qkv_n as u32);
             c_v_nat = upload_u32_5(C as u32, kv_dim as u32, 0, 0, qk_n as u32);
             c_pf_v_nat = upload_u32_6(C as u32, kv_dim as u32, 0, 0, qk_n as u32, w.qkv_n as u32);
-            p_qkv[l] = vk_pipe_create(SHADER_LLAMA_GEMV_Q4K_DP4A, 5, 1);
+            p_qkv[l] = lg_pipe(SHADER_LLAMA_GEMV_Q4K_DP4A, SHADER_LLAMA_GEMV_Q4K_DP4A_PTX, SHADER_LLAMA_GEMV_Q4K_DP4A_HIP, 5, 1);
             vk_pipe_bind(p_qkv[l], [b_x_q8, b_x_db, b_qk_nat, b_x, c_qkv_nat], [b_qkv]);
-            p_v_ex[l] = vk_pipe_create(SHADER_LLAMA_GEMV_Q6K_DP4A, 5, 1);
+            p_v_ex[l] = lg_pipe(SHADER_LLAMA_GEMV_Q6K_DP4A, SHADER_LLAMA_GEMV_Q6K_DP4A_PTX, SHADER_LLAMA_GEMV_Q6K_DP4A_HIP, 5, 1);
             vk_pipe_bind(p_v_ex[l], [b_x_q8, b_x_db, b_v_nat, b_x, c_v_nat], [b_qkv]);
             wgs_qkv[l] = (qk_n + 7) / 8;
             wgs_v_ex[l] = (kv_dim + 7) / 8;
@@ -899,18 +908,18 @@ fn run_gpu_backend(
         } else {
             let c_qkv = upload_u32_5(C as u32, w.qkv_n as u32, lu * ((w.qkv_n * q_words) as u32), lu * ((w.qkv_n * n_grps) as u32), 0);
             c_qkv_nat = c_qkv;
-            p_qkv[l] = vk_pipe_create(SHADER_LLAMA_GEMV_Q4_DP4A, 6, 1);
+            p_qkv[l] = lg_pipe(SHADER_LLAMA_GEMV_Q4_DP4A, SHADER_LLAMA_GEMV_Q4_DP4A_PTX, SHADER_LLAMA_GEMV_Q4_DP4A_HIP, 6, 1);
             vk_pipe_bind(p_qkv[l], [b_x_q8, b_x_db, b_qkv_q4, b_qkv_sc, b_x, c_qkv], [b_qkv]);
             wgs_qkv[l] = (w.qkv_n + 7) / 8;
             pf_qkv_n[l] = w.qkv_n;
         }
 
-        p_attn[l] = vk_pipe_create(SHADER_LLAMA_ROPE_GQA_ATTN, 6, 4);
+        p_attn[l] = lg_pipe(SHADER_LLAMA_ROPE_GQA_ATTN, SHADER_LLAMA_ROPE_GQA_ATTN_PTX, SHADER_LLAMA_ROPE_GQA_ATTN_HIP, 6, 4);
         vk_pipe_bind(p_attn[l], [b_qkv, b_cossin, c_att, b_pos_buf, b_k_cache, b_v_cache], [b_k_cache, b_v_cache, b_att_q8, b_att_db]);
 
-        p_attn_sk[l] = vk_pipe_create(SHADER_LLAMA_ROPE_GQA_SPLITK, 6, 3);
+        p_attn_sk[l] = lg_pipe(SHADER_LLAMA_ROPE_GQA_SPLITK, SHADER_LLAMA_ROPE_GQA_SPLITK_PTX, SHADER_LLAMA_ROPE_GQA_SPLITK_HIP, 6, 3);
         vk_pipe_bind(p_attn_sk[l], [b_qkv, b_cossin, c_att, b_pos_buf, b_k_cache, b_v_cache], [b_k_cache, b_v_cache, b_sk_part]);
-        p_attn_red[l] = vk_pipe_create(SHADER_LLAMA_ROPE_GQA_REDUCE, 2, 2);
+        p_attn_red[l] = lg_pipe(SHADER_LLAMA_ROPE_GQA_REDUCE, SHADER_LLAMA_ROPE_GQA_REDUCE_PTX, SHADER_LLAMA_ROPE_GQA_REDUCE_HIP, 2, 2);
         vk_pipe_bind(p_attn_red[l], [b_sk_part, c_att], [b_att_q8, b_att_db]);
 
         // O projection
@@ -921,7 +930,7 @@ fn run_gpu_backend(
             b_o_nat = upload_gguf_q4k(raw, gm, tid_o);
             c_o_nat = upload_u32_5(C as u32, C as u32, 0, 1, 0);
             c_pf_o_nat = upload_u32_6(C as u32, C as u32, 0, 1, 0, C as u32);
-            p_o[l] = vk_pipe_create(SHADER_LLAMA_GEMV_Q4K_DP4A, 5, 1);
+            p_o[l] = lg_pipe(SHADER_LLAMA_GEMV_Q4K_DP4A, SHADER_LLAMA_GEMV_Q4K_DP4A_PTX, SHADER_LLAMA_GEMV_Q4K_DP4A_HIP, 5, 1);
             vk_pipe_bind(p_o[l], [b_att_q8, b_att_db, b_o_nat, b_x, c_o_nat], [b_x]);
             wgs_o[l] = (C + 7) / 8;
             n_native_q4k = n_native_q4k + 1;
@@ -929,19 +938,19 @@ fn run_gpu_backend(
             b_o_nat = upload_gguf_q6k(raw, gm, tid_o);
             c_o_nat = upload_u32_5(C as u32, C as u32, 0, 1, 0);
             c_pf_o_nat = upload_u32_6(C as u32, C as u32, 0, 1, 0, C as u32);
-            p_o[l] = vk_pipe_create(SHADER_LLAMA_GEMV_Q6K_DP4A, 5, 1);
+            p_o[l] = lg_pipe(SHADER_LLAMA_GEMV_Q6K_DP4A, SHADER_LLAMA_GEMV_Q6K_DP4A_PTX, SHADER_LLAMA_GEMV_Q6K_DP4A_HIP, 5, 1);
             vk_pipe_bind(p_o[l], [b_att_q8, b_att_db, b_o_nat, b_x, c_o_nat], [b_x]);
             wgs_o[l] = (C + 7) / 8;
             n_native_q6k = n_native_q6k + 1;
         } else {
             let c_o = upload_u32_5(C as u32, C as u32, lu * ((C * q_words) as u32), lu * ((C * n_grps) as u32), 1);
             c_o_nat = c_o;
-            p_o[l] = vk_pipe_create(SHADER_LLAMA_GEMV_Q4_DP4A, 6, 1);
+            p_o[l] = lg_pipe(SHADER_LLAMA_GEMV_Q4_DP4A, SHADER_LLAMA_GEMV_Q4_DP4A_PTX, SHADER_LLAMA_GEMV_Q4_DP4A_HIP, 6, 1);
             vk_pipe_bind(p_o[l], [b_att_q8, b_att_db, b_o_q4, b_o_sc, b_x, c_o], [b_x]);
             wgs_o[l] = (C + 7) / 8;
         }
 
-        p_nffn[l] = vk_pipe_create(SHADER_LLAMA_RMSNORM_Q8, 4, 2);
+        p_nffn[l] = lg_pipe(SHADER_LLAMA_RMSNORM_Q8, SHADER_LLAMA_RMSNORM_Q8_PTX, SHADER_LLAMA_RMSNORM_Q8_HIP, 4, 2);
         vk_pipe_bind(p_nffn[l], [b_x, b_norm_ffn, b_eps, c_nf], [b_x_q8, b_x_db]);
 
         // Gate+Up projection
@@ -953,14 +962,14 @@ fn run_gpu_backend(
             b_gu_nat = upload_gguf_q4k_2(raw, gm, tid_g, tid_u);
             c_gu_nat = upload_u32_5(C as u32, w.gu_n as u32, 0, 0, 0);
             c_pf_gu_nat = upload_u32_6(C as u32, w.gu_n as u32, 0, 0, 0, w.gu_n as u32);
-            p_gu[l] = vk_pipe_create(SHADER_LLAMA_GEMV_Q4K_DP4A, 5, 1);
+            p_gu[l] = lg_pipe(SHADER_LLAMA_GEMV_Q4K_DP4A, SHADER_LLAMA_GEMV_Q4K_DP4A_PTX, SHADER_LLAMA_GEMV_Q4K_DP4A_HIP, 5, 1);
             vk_pipe_bind(p_gu[l], [b_x_q8, b_x_db, b_gu_nat, b_x, c_gu_nat], [b_gu]);
             wgs_gu[l] = (w.gu_n + 7) / 8;
             n_native_q4k = n_native_q4k + 2;
         } else {
             let c_gu = upload_u32_5(C as u32, w.gu_n as u32, lu * ((w.gu_n * q_words) as u32), lu * ((w.gu_n * n_grps) as u32), 0);
             c_gu_nat = c_gu;
-            p_gu[l] = vk_pipe_create(SHADER_LLAMA_GEMV_Q4_DP4A, 6, 1);
+            p_gu[l] = lg_pipe(SHADER_LLAMA_GEMV_Q4_DP4A, SHADER_LLAMA_GEMV_Q4_DP4A_PTX, SHADER_LLAMA_GEMV_Q4_DP4A_HIP, 6, 1);
             vk_pipe_bind(p_gu[l], [b_x_q8, b_x_db, b_gu_q4, b_gu_sc, b_x, c_gu], [b_gu]);
             wgs_gu[l] = (w.gu_n + 7) / 8;
         }
@@ -973,7 +982,7 @@ fn run_gpu_backend(
             b_dn_nat = upload_gguf_q4k(raw, gm, tid_d);
             c_dn_nat = upload_u32_5(H_ff as u32, C as u32, 0, 1, 0);
             c_pf_dn_nat = upload_u32_6(H_ff as u32, C as u32, 0, 1, 0, C as u32);
-            p_dn[l] = vk_pipe_create(SHADER_LLAMA_GEMV_Q4K_DP4A, 5, 1);
+            p_dn[l] = lg_pipe(SHADER_LLAMA_GEMV_Q4K_DP4A, SHADER_LLAMA_GEMV_Q4K_DP4A_PTX, SHADER_LLAMA_GEMV_Q4K_DP4A_HIP, 5, 1);
             vk_pipe_bind(p_dn[l], [b_h_q8, b_h_db, b_dn_nat, b_x, c_dn_nat], [b_x]);
             wgs_dn[l] = (C + 7) / 8;
             n_native_q4k = n_native_q4k + 1;
@@ -981,14 +990,14 @@ fn run_gpu_backend(
             b_dn_nat = upload_gguf_q6k(raw, gm, tid_d);
             c_dn_nat = upload_u32_5(H_ff as u32, C as u32, 0, 1, 0);
             c_pf_dn_nat = upload_u32_6(H_ff as u32, C as u32, 0, 1, 0, C as u32);
-            p_dn[l] = vk_pipe_create(SHADER_LLAMA_GEMV_Q6K_DP4A, 5, 1);
+            p_dn[l] = lg_pipe(SHADER_LLAMA_GEMV_Q6K_DP4A, SHADER_LLAMA_GEMV_Q6K_DP4A_PTX, SHADER_LLAMA_GEMV_Q6K_DP4A_HIP, 5, 1);
             vk_pipe_bind(p_dn[l], [b_h_q8, b_h_db, b_dn_nat, b_x, c_dn_nat], [b_x]);
             wgs_dn[l] = (C + 7) / 8;
             n_native_q6k = n_native_q6k + 1;
         } else {
             let c_dn = upload_u32_5(H_ff as u32, C as u32, lu * ((C * dn_words) as u32), lu * ((C * dn_grps) as u32), 1);
             c_dn_nat = c_dn;
-            p_dn[l] = vk_pipe_create(SHADER_LLAMA_GEMV_Q4_DP4A, 6, 1);
+            p_dn[l] = lg_pipe(SHADER_LLAMA_GEMV_Q4_DP4A, SHADER_LLAMA_GEMV_Q4_DP4A_PTX, SHADER_LLAMA_GEMV_Q4_DP4A_HIP, 6, 1);
             vk_pipe_bind(p_dn[l], [b_h_q8, b_h_db, b_dn_q4, b_dn_sc, b_x, c_dn], [b_x]);
             wgs_dn[l] = (C + 7) / 8;
         }
@@ -1002,7 +1011,7 @@ fn run_gpu_backend(
             if p_pf_qkv[l] < 0 {
                 has_coop_pf = false;
             } else {
-                p_pf_natt[l] = vk_pipe_create(SHADER_LLAMA_RMSNORM_B, 5, 1);
+                p_pf_natt[l] = lg_pipe(SHADER_LLAMA_RMSNORM_B, SHADER_LLAMA_RMSNORM_B_PTX, SHADER_LLAMA_RMSNORM_B_HIP, 5, 1);
                 vk_pipe_bind(p_pf_natt[l], [b_x_b, b_norm_att, b_eps, c_na, b_pf_bcfg], [b_xn_b]);
                 if qkv_native_all || qkv_native_split {
                     vk_pipe_bind(p_pf_qkv[l], [b_xn_b, b_qk_nat, b_x_b, c_pf_qkv_nat, b_pf_bcfg], [b_qkv_b]);
@@ -1013,9 +1022,9 @@ fn run_gpu_backend(
                 } else {
                     vk_pipe_bind(p_pf_qkv[l], [b_xn_b, b_qkv_q4, b_qkv_sc, b_x_b, c_qkv_nat, b_pf_bcfg], [b_qkv_b]);
                 }
-                p_pf_kvw[l] = vk_pipe_create(SHADER_LLAMA_PREFILL_KV_WRITE_B, 4, 2);
+                p_pf_kvw[l] = lg_pipe(SHADER_LLAMA_PREFILL_KV_WRITE_B, SHADER_LLAMA_PREFILL_KV_WRITE_B_PTX, SHADER_LLAMA_PREFILL_KV_WRITE_B_HIP, 4, 2);
                 vk_pipe_bind(p_pf_kvw[l], [b_qkv_b, b_cossin, c_att, b_pf_bcfg], [b_k_cache, b_v_cache]);
-                p_pf_attn[l] = vk_pipe_create(SHADER_LLAMA_PREFILL_ATTN_B, 6, 1);
+                p_pf_attn[l] = lg_pipe(SHADER_LLAMA_PREFILL_ATTN_B, SHADER_LLAMA_PREFILL_ATTN_B_PTX, SHADER_LLAMA_PREFILL_ATTN_B_HIP, 6, 1);
                 vk_pipe_bind(p_pf_attn[l], [b_qkv_b, b_cossin, c_att, b_pf_bcfg, b_k_cache, b_v_cache], [b_att_b]);
                 if ot == 12 {
                     p_pf_o[l] = vk_pipe_create(SHADER_LLAMA_GEMM_Q4K_COOP, 5, 1);
@@ -1027,7 +1036,7 @@ fn run_gpu_backend(
                     p_pf_o[l] = vk_pipe_create(SHADER_LLAMA_GEMM_Q4_COOP, 6, 1);
                     vk_pipe_bind(p_pf_o[l], [b_att_b, b_o_q4, b_o_sc, b_x_b, c_o_nat, b_pf_bcfg], [b_x_b]);
                 }
-                p_pf_nffn[l] = vk_pipe_create(SHADER_LLAMA_RMSNORM_B, 5, 1);
+                p_pf_nffn[l] = lg_pipe(SHADER_LLAMA_RMSNORM_B, SHADER_LLAMA_RMSNORM_B_PTX, SHADER_LLAMA_RMSNORM_B_HIP, 5, 1);
                 vk_pipe_bind(p_pf_nffn[l], [b_x_b, b_norm_ffn, b_eps, c_nf, b_pf_bcfg], [b_xn_b]);
                 if gu_native {
                     p_pf_gu[l] = vk_pipe_create(SHADER_LLAMA_GEMM_Q4K_COOP, 5, 1);
@@ -1056,24 +1065,24 @@ fn run_gpu_backend(
     }
 
     let c_nfin = upload_u32_2(C as u32, 0);
-    let p_nfin = vk_pipe_create(SHADER_LLAMA_RMSNORM_Q8, 4, 2);
+    let p_nfin = lg_pipe(SHADER_LLAMA_RMSNORM_Q8, SHADER_LLAMA_RMSNORM_Q8_PTX, SHADER_LLAMA_RMSNORM_Q8_HIP, 4, 2);
     vk_pipe_bind(p_nfin, [b_x, b_norm_fin, b_eps, c_nfin], [b_x_q8, b_x_db]);
 
     var p_lm: i64 = -1;
     var wgs_lm: i64 = (w.V + 7) / 8;
     if out_kt == 12 {
         let c_lm = upload_u32_5(C as u32, w.V as u32, 0, 0, 0);
-        p_lm = vk_pipe_create(SHADER_LLAMA_GEMV_Q4K_DP4A, 5, 1);
+        p_lm = lg_pipe(SHADER_LLAMA_GEMV_Q4K_DP4A, SHADER_LLAMA_GEMV_Q4K_DP4A_PTX, SHADER_LLAMA_GEMV_Q4K_DP4A_HIP, 5, 1);
         vk_pipe_bind(p_lm, [b_x_q8, b_x_db, b_lm_k, b_x, c_lm], [b_logits]);
         wgs_lm = (w.V + 7) / 8;
     } else if out_kt == 14 {
         let c_lm = upload_u32_5(C as u32, w.V as u32, 0, 0, 0);
-        p_lm = vk_pipe_create(SHADER_LLAMA_GEMV_Q6K_DP4A, 5, 1);
+        p_lm = lg_pipe(SHADER_LLAMA_GEMV_Q6K_DP4A, SHADER_LLAMA_GEMV_Q6K_DP4A_PTX, SHADER_LLAMA_GEMV_Q6K_DP4A_HIP, 5, 1);
         vk_pipe_bind(p_lm, [b_x_q8, b_x_db, b_lm_k, b_x, c_lm], [b_logits]);
         wgs_lm = (w.V + 7) / 8;
     } else {
         let c_lm = upload_u32_5(C as u32, w.V as u32, 0, 0, 0);
-        p_lm = vk_pipe_create(SHADER_LLAMA_GEMV_Q4_DP4A, 6, 1);
+        p_lm = lg_pipe(SHADER_LLAMA_GEMV_Q4_DP4A, SHADER_LLAMA_GEMV_Q4_DP4A_PTX, SHADER_LLAMA_GEMV_Q4_DP4A_HIP, 6, 1);
         vk_pipe_bind(p_lm, [b_x_q8, b_x_db, b_lm_q4, b_lm_sc, b_x, c_lm], [b_logits]);
     }
     if n_native_q4k > 0 || n_native_q6k > 0 {
@@ -1083,9 +1092,9 @@ fn run_gpu_backend(
     }
 
     let c_arg = upload_u32_1(w.V as u32);
-    let p_arg1 = vk_pipe_create(SHADER_LLAMA_ARGMAX_P1, 2, 2);
+    let p_arg1 = lg_pipe(SHADER_LLAMA_ARGMAX_P1, SHADER_LLAMA_ARGMAX_P1_PTX, SHADER_LLAMA_ARGMAX_P1_HIP, 2, 2);
     vk_pipe_bind(p_arg1, [b_logits, c_arg], [b_pval, b_pidx]);
-    let p_arg2 = vk_pipe_create(SHADER_LLAMA_ARGMAX_P2, 2, 3);
+    let p_arg2 = lg_pipe(SHADER_LLAMA_ARGMAX_P2, SHADER_LLAMA_ARGMAX_P2_PTX, SHADER_LLAMA_ARGMAX_P2_HIP, 2, 3);
     vk_pipe_bind(p_arg2, [b_pval, b_pidx], [b_tok_cfg, b_pos_buf, b_gen_ids]);
 
     let swi_wgs = (dn_grps + 3) / 4;
