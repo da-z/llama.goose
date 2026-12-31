@@ -335,12 +335,69 @@ fn ink2_gemv_f16(
     if lane == 0 { Y[y_off + row] = sum; }
 }
 
-// 6. Packed Q8_0 GEMV (group-32 int8x4 + packed 2xF16 scales): Y[y_off + row] = W[row] @ X[x_off..]
-//    cfg = [N, K, w_u32_off, s_u32_off, x_off, y_off]
-//    Dispatch: ((N + 3) / 4, 1, 1); wg_x = 128 (4 warps = 4 rows/WG)
-fn ink2_gemv_q8(
+// 5b. Group-16 Q8_1 Activation Quantizer: X[x_off..x_off+K] -> X_q8[q_off..], X_d[d_off..]
+//     1 warp (32 threads) per 2 groups of 16 (or 16 threads per group of 16):
+//     cfg = [K, x_off_f32, q_off_u32, d_off_f32]
+//     Dispatch: (K / 16, 1, 1); wg_x = 16 (16 threads = 1 group of 16 floats -> 4 u32 + 1 f32 scale!)
+fn ink2_quant_q8_16(
     X: const f32[:],
-    W_q8: const u32[:],
+    cfg: const u32[:],
+    X_q8: u32[:],
+    X_d: f32[:]
+) {
+    gpu_workgroup(32, 1, 1);
+    let lx: u32 = gpu_lx();
+    let half_w: u32 = lx >> 4;     // 0 or 1
+    let lane16: u32 = lx & 15;     // 0..15
+    let g: u32 = gpu_wg_x() * 2 + half_w;
+    let K: u32 = cfg[0];
+    let x_off: u32 = cfg[1];
+    let q_off: u32 = cfg[2];
+    let d_off: u32 = cfg[3];
+    let valid: bool = (g * 16 < K);
+    var sVal: f32[32] = [0.0; 32];
+    var sQ: u32[32] = [0; 32];
+    let v: f32 = if valid { X[x_off + g * 16 + lane16] } else { 0.0 };
+    let av: f32 = if v < 0.0 { -v } else { v };
+    sVal[lx] = av;
+    gpu_barrier();
+
+    let base: u32 = half_w * 16;
+    if lane16 < 8 { let b: f32 = sVal[base + lane16 + 8]; if b > sVal[base + lane16] { sVal[base + lane16] = b; } }
+    gpu_barrier();
+    if lane16 < 4 { let b: f32 = sVal[base + lane16 + 4]; if b > sVal[base + lane16] { sVal[base + lane16] = b; } }
+    gpu_barrier();
+    if lane16 < 2 { let b: f32 = sVal[base + lane16 + 2]; if b > sVal[base + lane16] { sVal[base + lane16] = b; } }
+    gpu_barrier();
+    let amax: f32 = if sVal[base + 1] > sVal[base] { sVal[base + 1] } else { sVal[base] };
+    let sc: f32 = amax / 127.0;
+    let inv: f32 = if sc > 0.0 { 1.0 / sc } else { 0.0 };
+    let xf: f32 = v * inv;
+    var qi: i32 = if xf >= 0.0 { (xf + 0.5) as i32 } else { (xf - 0.5) as i32 };
+    if qi > 127 { qi = 127; }
+    if qi < -127 { qi = -127; }
+    sQ[lx] = (qi as u32) & 255;
+    gpu_barrier();
+
+    if valid && lane16 < 4 {
+        let p0: u32 = sQ[base + lane16 * 4 + 0];
+        let p1: u32 = sQ[base + lane16 * 4 + 1];
+        let p2: u32 = sQ[base + lane16 * 4 + 2];
+        let p3: u32 = sQ[base + lane16 * 4 + 3];
+        X_q8[q_off + g * 4 + lane16] = p0 | (p1 << 8) | (p2 << 16) | (p3 << 24);
+    }
+    if valid && lane16 == 0 {
+        X_d[d_off + g] = sc;
+    }
+}
+
+// 6. Hardware DP4A Packed Q8_0 GEMV with 128-bit UVec4 coalesced W_q8 loads + SMEM X_q8/X_d!
+//    cfg = [N, K, w_u32_off, s_u32_off, xq_u32_off, y_off] (w_v4_off = w_u32_off >> 2, xd_off = xq_u32_off >> 2)
+//    Dispatch: ((N + 3) / 4, 1, 1); wg_x = 128 (4 warps = 4 rows/WG; SMEM <= 3.8 KB!)
+fn ink2_gemv_q8(
+    X_q8: const u32[:],
+    X_d: const f32[:],
+    W_q8: const UVec4[:],
     W_sc: const u32[:],
     cfg: const u32[:],
     Y: f32[:]
@@ -352,29 +409,48 @@ fn ink2_gemv_q8(
     let row: u32 = gpu_wg_x() * 4 + wy;
     let N: u32 = cfg[0];
     let K: u32 = cfg[1];
-    let w_off: u32 = cfg[2];
+    let w_v4: u32 = cfg[2] >> 2;
     let s_off: u32 = cfg[3];
-    let x_off: u32 = cfg[4];
+    let xq_off: u32 = cfg[4];
     let y_off: u32 = cfg[5];
+    let xd_off: u32 = xq_off >> 2;
+
+    let k4: u32 = K >> 2;      // <= 768 (for K=3072) or 576 (for K=2304)
+    let ng16: u32 = K >> 4;    // <= 192 or 144 (== number of UVec4 per row!)
+    var sXq: u32[768] = [0; 768];
+    var sXd: f32[192] = [0.0; 192];
+
+    var i: u32 = lx;
+    while i < k4 {
+        sXq[i] = X_q8[xq_off + i];
+        i = i + 128;
+    }
+    var j: u32 = lx;
+    while j < ng16 {
+        sXd[j] = X_d[xd_off + j];
+        j = j + 128;
+    }
+    gpu_barrier();
     if row >= N { return; }
 
-    let k4: u32 = K >> 2;
-    let ng: u32 = K >> 5;
-    let ng2: u32 = ng >> 1;
-    let rb: u32 = w_off + row * k4;
-    let sb: u32 = s_off + row * ng2;
+    let ng32: u32 = K >> 5;
+    let ng32_2: u32 = ng32 >> 1;
+    let rb4: u32 = w_v4 + row * ng16;
+    let sb: u32 = s_off + row * ng32_2;
     var acc: f32 = 0.0;
-    var widx: u32 = lane;
-    while widx < k4 {
-        let g: u32 = widx >> 3;
-        let sw: u32 = W_sc[sb + (g >> 1)];
-        let sc: f32 = if (g & 1) == 0 { gpu_unpack_f16_lo(sw) } else { gpu_unpack_f16_hi(sw) };
-        let pk: u32 = W_q8[rb + widx];
-        let xb: u32 = x_off + widx * 4;
-        let d: f32 = ink2_i8(pk, 0) * X[xb + 0] + ink2_i8(pk, 8) * X[xb + 1]
-                   + ink2_i8(pk, 16) * X[xb + 2] + ink2_i8(pk, 24) * X[xb + 3];
-        acc = acc + d * sc;
-        widx = widx + 32;
+    var g16: u32 = lane;
+    while g16 < ng16 {
+        let g32: u32 = g16 >> 1;
+        let sw: u32 = W_sc[sb + (g32 >> 1)];
+        let wsc: f32 = if (g32 & 1) == 0 { gpu_unpack_f16_lo(sw) } else { gpu_unpack_f16_hi(sw) };
+        let wv: UVec4 = W_q8[rb4 + g16];
+        let xb: u32 = g16 * 4;
+        let dp: i32 = gpu_dp4a(wv.x, sXq[xb + 0])
+                    + gpu_dp4a(wv.y, sXq[xb + 1])
+                    + gpu_dp4a(wv.z, sXq[xb + 2])
+                    + gpu_dp4a(wv.w, sXq[xb + 3]);
+        acc = acc + (dp as f32) * (wsc * sXd[g16]);
+        g16 = g16 + 32;
     }
     let sum: f32 = gpu_subgroup_add(acc);
     if lane == 0 { Y[y_off + row] = sum; }
@@ -423,7 +499,7 @@ fn ink2_attn_prep(
         let is_v: bool = (wy == 1);
         let y_off: u32 = if is_v { 7608 } else { 6552 }; // Q(3072)+Gate(3072)+Rel(384)+Sink(24)=6552; +K(1024)+Ktaps(32)=7608
         let tap_off: u32 = y_off + 1024 + g * 4;
-        let ring_base: u32 = vslot * 4096;
+        let ring_base: u32 = vslot * 16384;
         let conv_base: u32 = l * 4096;
 
         let dt0: f32 = if is_full != 0 { Y_proj[tap_off + 0] } else { 0.0 };
@@ -434,9 +510,9 @@ fn ink2_attn_prep(
         let p1_ok: bool = pos >= 1;
         let p2_ok: bool = pos >= 2;
         let p3_ok: bool = pos >= 3;
-        let r1: u32 = if p1_ok { ((pos - 1) & 3) * 1024 } else { 0 };
-        let r2: u32 = if p2_ok { ((pos - 2) & 3) * 1024 } else { 0 };
-        let r3: u32 = if p3_ok { ((pos - 3) & 3) * 1024 } else { 0 };
+        let r1: u32 = if p1_ok { ((pos - 1) & 15) * 1024 } else { 0 };
+        let r2: u32 = if p2_ok { ((pos - 2) & 15) * 1024 } else { 0 };
+        let r3: u32 = if p3_ok { ((pos - 3) & 15) * 1024 } else { 0 };
 
         var v0: f32 = 0.0; var v1: f32 = 0.0; var v2: f32 = 0.0; var v3: f32 = 0.0;
         var raw0: f32 = 0.0; var raw1: f32 = 0.0; var raw2: f32 = 0.0; var raw3: f32 = 0.0;
@@ -470,7 +546,7 @@ fn ink2_attn_prep(
         let dst: u32 = kv_base + (cell * 8 + g) * 64 + lane * 2;
         let pk0: u32 = gpu_pack_f16(v0 * f_sc, v1 * f_sc);
         let pk1: u32 = gpu_pack_f16(v2 * f_sc, v3 * f_sc);
-        let rw_off: u32 = ring_base + (pos & 3) * 1024 + g * 128 + lane * 4;
+        let rw_off: u32 = ring_base + (pos & 15) * 1024 + g * 128 + lane * 4;
         if is_v {
             V_cache[dst + 0] = pk0;
             V_cache[dst + 1] = pk1;
@@ -616,14 +692,14 @@ fn ink2_post_conv(
     let dst_slot: u32 = cfg[5];
     let pos: u32 = PosBuf[0];
 
-    let ring_base: u32 = vslot * 9216;
+    let ring_base: u32 = vslot * 36864;
     let x0: f32 = X_in[c];
-    let x1: f32 = if pos >= 1 { Ring[ring_base + ((pos - 1) & 3) * 2304 + c] } else { 0.0 };
-    let x2: f32 = if pos >= 2 { Ring[ring_base + ((pos - 2) & 3) * 2304 + c] } else { 0.0 };
-    let x3: f32 = if pos >= 3 { Ring[ring_base + ((pos - 3) & 3) * 2304 + c] } else { 0.0 };
+    let x1: f32 = if pos >= 1 { Ring[ring_base + ((pos - 1) & 15) * 2304 + c] } else { 0.0 };
+    let x2: f32 = if pos >= 2 { Ring[ring_base + ((pos - 2) & 15) * 2304 + c] } else { 0.0 };
+    let x3: f32 = if pos >= 3 { Ring[ring_base + ((pos - 3) & 15) * 2304 + c] } else { 0.0 };
     let tb: u32 = (l * 2304 + c) * 4;
     let conv: f32 = (Taps[tb + 3] * x0 + Taps[tb + 2] * x1 + Taps[tb + 1] * x2 + Taps[tb + 0] * x3 + x0) * 0.44721360;
-    Ring[ring_base + (pos & 3) * 2304 + c] = x0;
+    Ring[ring_base + (pos & 15) * 2304 + c] = x0;
 
     var res: f32 = conv;
     if add_mode == 1 { res = res + States[src_slot * 2304 + c]; }
@@ -637,7 +713,8 @@ fn ink2_post_conv(
 }
 
 // 10. Inkling 2 Router Top-8 (128 experts, F32 router [24 * 128 * 2304] + bias [24 * 128], sigmoid, scale=8.0)
-//     Dispatch: (1, 1, 1); wg_x = 128 (1 thread per expert)
+//     Coalesced 4-warp dot product with SMEM X_in[2304] (9 KB SMEM)!
+//     Dispatch: (1, 1, 1); wg_x = 128 (4 warps x 32 experts/warp = 128 experts, 32 lanes cooperate per expert!)
 fn ink2_router_top8(
     X_in: const f32[:],      // [2304]
     Router: const f32[:],    // [24 * 128 * 2304]
@@ -647,38 +724,58 @@ fn ink2_router_top8(
     Top_w: f32[:]            // [8]
 ) {
     gpu_workgroup(128, 1, 1);
-    let e: u32 = gpu_lx();
+    let lx: u32 = gpu_lx();
+    let wy: u32 = lx >> 5;
+    let lane: u32 = lx & 31;
     let l: u32 = cfg[0];
-    let rb: u32 = (l * 128 + e) * 2304;
+    var sX: f32[2304] = [0.0; 2304];
     var sSc: f32[128] = [0.0; 128];
     var sBias: f32[128] = [0.0; 128];
     var sSel: f32[8] = [0.0; 8];
 
-    var acc: f32 = 0.0;
-    var c: u32 = 0;
-    while c < 2304 {
-        acc = acc + Router[rb + c] * X_in[c];
-        c = c + 1;
+    var xi: u32 = lx;
+    while xi < 2304 {
+        sX[xi] = X_in[xi];
+        xi = xi + 128;
     }
-    let sc: f32 = 1.0 / (1.0 + exp(-acc));
-    let b: f32 = sc + Bias[l * 128 + e];
-    sSc[e] = sc;
-    sBias[e] = b;
     gpu_barrier();
 
+    let lbase: u32 = l * 128 * 2304;
+    var ei: u32 = 0;
+    while ei < 32 {
+        let e: u32 = wy * 32 + ei;
+        let rb: u32 = lbase + e * 2304;
+        var acc: f32 = 0.0;
+        var c: u32 = lane;
+        while c < 2304 {
+            acc = acc + Router[rb + c] * sX[c];
+            c = c + 32;
+        }
+        let dot: f32 = gpu_subgroup_add(acc);
+        if lane == 0 {
+            let sc: f32 = 1.0 / (1.0 + exp(-dot));
+            sSc[e] = sc;
+            sBias[e] = sc + Bias[l * 128 + e];
+        }
+        ei = ei + 1;
+    }
+    gpu_barrier();
+
+    let my_b: f32 = sBias[lx];
+    let my_sc: f32 = sSc[lx];
     var rank: u32 = 0;
     var j: u32 = 0;
     while j < 128 {
         let bj: f32 = sBias[j];
-        if bj > b || (bj == b && j < e) { rank = rank + 1; }
+        if bj > my_b || (bj == my_b && j < lx) { rank = rank + 1; }
         j = j + 1;
     }
     if rank < 8 {
-        Top_ids[rank] = e;
-        sSel[rank] = sc;
+        Top_ids[rank] = lx;
+        sSel[rank] = my_sc;
     }
     gpu_barrier();
-    if e == 0 {
+    if lx == 0 {
         let sum: f32 = sSel[0] + sSel[1] + sSel[2] + sSel[3] + sSel[4] + sSel[5] + sSel[6] + sSel[7] + 1.0e-20;
         let fac: f32 = 8.0 / sum;
         var k: u32 = 0;
@@ -689,15 +786,18 @@ fn ink2_router_top8(
     }
 }
 
-// 11. 6-Bank Tiered NVFP4 MoE Gate+Up + Softcapped SwiGLU (C=2304, H_ff=1152, 36 SB/row, blob=1119748 u32)
+// 11. 6-Bank Tiered NVFP4 MoE Gate+Up + Softcapped SwiGLU (128-bit UVec4 + DP4A + sPair[256] + SMEM X_q8!)
+//     C=2304 (36 SB = 324 u32 = 81 UVec4/row), H_ff=1152, blob=279937 UVec4.
 //     Dispatch: (288, 8, 1); wg_x = 128 (4 rows/WG x 288 WGs = 1152 rows; gy = k in 0..7)
 fn ink2_moe_nvfp4_gu(
-    X_in: const f32[:],      // [2304]
+    X_q8: const u32[:],      // [576] (2304 / 4)
+    X_d: const f32[:],       // [144] (2304 / 16)
     Top_ids: const u32[:],   // [8]
     SlotMap: const u32[:],   // [24 * 128]
-    Exp0: const u32[:], Exp1: const u32[:], Exp2: const u32[:], Exp3: const u32[:],
-    Exp4: const u32[:], Exp5: const u32[:],
+    Exp0: const UVec4[:], Exp1: const UVec4[:], Exp2: const UVec4[:], Exp3: const UVec4[:],
+    Exp4: const UVec4[:], Exp5: const UVec4[:],
     Ue4m3: const f32[:],     // [256]
+    PairLut: const u32[:],   // [256] (i8_lo | (i8_hi << 8) for 2*E2M1)
     cfg: const u32[:],       // [layer]
     Mid: f32[:]              // [8 * 1152]
 ) {
@@ -707,98 +807,170 @@ fn ink2_moe_nvfp4_gu(
     let lane: u32 = lx & 31;
     let row: u32 = gpu_wg_x() * 4 + wy;
     let k: u32 = gpu_wg_y();
-    if row >= 1152 { return; }
+
+    var sU8: f32[256] = [0.0; 256];
+    var sPair: u32[256] = [0; 256];
+    var sXq: u32[576] = [0; 576];
+    var sXd: f32[144] = [0.0; 144];
+    var sRow: u32[1296] = [0; 1296]; // 4 warps x 324 u32 = 5,184 B
+
+    sU8[lx] = Ue4m3[lx]; sU8[lx + 128] = Ue4m3[lx + 128];
+    sPair[lx] = PairLut[lx]; sPair[lx + 128] = PairLut[lx + 128];
+    var xi: u32 = lx;
+    while xi < 576 { sXq[xi] = X_q8[xi]; xi = xi + 128; }
+    var di: u32 = lx;
+    while di < 144 { sXd[di] = X_d[di] * 0.5; di = di + 128; }
+    gpu_barrier();
 
     let l: u32 = cfg[0];
     let eid: u32 = Top_ids[k];
     let sm: u32 = SlotMap[l * 128 + eid];
     let bank: u32 = sm >> 16;
     let lslot: u32 = sm & 65535;
-    let blob_u32: u32 = 1119748; // 4,478,992 / 4
-    let eb: u32 = lslot * blob_u32;
-    let g_row: u32 = eb + row * 324;             // 36 SB * 9 u32 = 324 u32/row
-    let u_row: u32 = eb + 373248 + row * 324;    // 1152 * 324 = 373,248
+    let eb4: u32 = lslot * 279937;
+    let w_sm: u32 = wy * 324;
 
-    var sg: f32 = 0.0; var su: f32 = 0.0;
-    if bank == 0 { sg = uintBitsToFloat(Exp0[eb + 1119744]); su = uintBitsToFloat(Exp0[eb + 1119745]); }
-    else if bank == 1 { sg = uintBitsToFloat(Exp1[eb + 1119744]); su = uintBitsToFloat(Exp1[eb + 1119745]); }
-    else if bank == 2 { sg = uintBitsToFloat(Exp2[eb + 1119744]); su = uintBitsToFloat(Exp2[eb + 1119745]); }
-    else if bank == 3 { sg = uintBitsToFloat(Exp3[eb + 1119744]); su = uintBitsToFloat(Exp3[eb + 1119745]); }
-    else if bank == 4 { sg = uintBitsToFloat(Exp4[eb + 1119744]); su = uintBitsToFloat(Exp4[eb + 1119745]); }
-    else { sg = uintBitsToFloat(Exp5[eb + 1119744]); su = uintBitsToFloat(Exp5[eb + 1119745]); }
+    var tv: UVec4 = Exp0[0];
+    if bank == 0 { tv = Exp0[eb4 + 279936]; }
+    else if bank == 1 { tv = Exp1[eb4 + 279936]; }
+    else if bank == 2 { tv = Exp2[eb4 + 279936]; }
+    else if bank == 3 { tv = Exp3[eb4 + 279936]; }
+    else if bank == 4 { tv = Exp4[eb4 + 279936]; }
+    else { tv = Exp5[eb4 + 279936]; }
+    let sg: f32 = uintBitsToFloat(tv.x);
+    let su: f32 = uintBitsToFloat(tv.y);
+
+    // 1. 128-bit UVec4 coalesced load of Gate row (81 UVec4 = 324 u32) into sRow
+    let g_row4: u32 = eb4 + row * 81;
+    var v0: UVec4 = tv; var v1: UVec4 = tv; var v2: UVec4 = tv;
+    if bank == 0 {
+        v0 = Exp0[g_row4 + lane]; v1 = Exp0[g_row4 + 32 + lane];
+        if lane < 17 { v2 = Exp0[g_row4 + 64 + lane]; }
+    } else if bank == 1 {
+        v0 = Exp1[g_row4 + lane]; v1 = Exp1[g_row4 + 32 + lane];
+        if lane < 17 { v2 = Exp1[g_row4 + 64 + lane]; }
+    } else if bank == 2 {
+        v0 = Exp2[g_row4 + lane]; v1 = Exp2[g_row4 + 32 + lane];
+        if lane < 17 { v2 = Exp2[g_row4 + 64 + lane]; }
+    } else if bank == 3 {
+        v0 = Exp3[g_row4 + lane]; v1 = Exp3[g_row4 + 32 + lane];
+        if lane < 17 { v2 = Exp3[g_row4 + 64 + lane]; }
+    } else if bank == 4 {
+        v0 = Exp4[g_row4 + lane]; v1 = Exp4[g_row4 + 32 + lane];
+        if lane < 17 { v2 = Exp4[g_row4 + 64 + lane]; }
+    } else {
+        v0 = Exp5[g_row4 + lane]; v1 = Exp5[g_row4 + 32 + lane];
+        if lane < 17 { v2 = Exp5[g_row4 + 64 + lane]; }
+    }
+    let o0: u32 = w_sm + lane * 4;
+    sRow[o0] = v0.x; sRow[o0 + 1] = v0.y; sRow[o0 + 2] = v0.z; sRow[o0 + 3] = v0.w;
+    let o1: u32 = w_sm + 128 + lane * 4;
+    sRow[o1] = v1.x; sRow[o1 + 1] = v1.y; sRow[o1 + 2] = v1.z; sRow[o1 + 3] = v1.w;
+    if lane < 17 {
+        let o2: u32 = w_sm + 256 + lane * 4;
+        sRow[o2] = v2.x; sRow[o2 + 1] = v2.y; sRow[o2 + 2] = v2.z; sRow[o2 + 3] = v2.w;
+    }
+    gpu_barrier();
 
     var ag: f32 = 0.0;
-    var au: f32 = 0.0;
-    // 36 superblocks x 4 sub-blocks = 144 sub-blocks; stride 32 across warp lanes
-    var sub: u32 = lane;
-    while sub < 144 {
-        let sb: u32 = sub >> 2;
-        let sb_i: u32 = sub & 3;
-        let sh: u32 = sb_i * 8;
-        let g_off: u32 = g_row + sb * 9;
-        let u_off: u32 = u_row + sb * 9;
-        var gd: u32 = 0; var gq0: u32 = 0; var gq1: u32 = 0;
-        var ud: u32 = 0; var uq0: u32 = 0; var uq1: u32 = 0;
-        if bank == 0 {
-            gd = Exp0[g_off]; gq0 = Exp0[g_off + 1 + sb_i * 2]; gq1 = Exp0[g_off + 2 + sb_i * 2];
-            ud = Exp0[u_off]; uq0 = Exp0[u_off + 1 + sb_i * 2]; uq1 = Exp0[u_off + 2 + sb_i * 2];
-        } else if bank == 1 {
-            gd = Exp1[g_off]; gq0 = Exp1[g_off + 1 + sb_i * 2]; gq1 = Exp1[g_off + 2 + sb_i * 2];
-            ud = Exp1[u_off]; uq0 = Exp1[u_off + 1 + sb_i * 2]; uq1 = Exp1[u_off + 2 + sb_i * 2];
-        } else if bank == 2 {
-            gd = Exp2[g_off]; gq0 = Exp2[g_off + 1 + sb_i * 2]; gq1 = Exp2[g_off + 2 + sb_i * 2];
-            ud = Exp2[u_off]; uq0 = Exp2[u_off + 1 + sb_i * 2]; uq1 = Exp2[u_off + 2 + sb_i * 2];
-        } else if bank == 3 {
-            gd = Exp3[g_off]; gq0 = Exp3[g_off + 1 + sb_i * 2]; gq1 = Exp3[g_off + 2 + sb_i * 2];
-            ud = Exp3[u_off]; uq0 = Exp3[u_off + 1 + sb_i * 2]; uq1 = Exp3[u_off + 2 + sb_i * 2];
-        } else if bank == 4 {
-            gd = Exp4[g_off]; gq0 = Exp4[g_off + 1 + sb_i * 2]; gq1 = Exp4[g_off + 2 + sb_i * 2];
-            ud = Exp4[u_off]; uq0 = Exp4[u_off + 1 + sb_i * 2]; uq1 = Exp4[u_off + 2 + sb_i * 2];
-        } else {
-            gd = Exp5[g_off]; gq0 = Exp5[g_off + 1 + sb_i * 2]; gq1 = Exp5[g_off + 2 + sb_i * 2];
-            ud = Exp5[u_off]; uq0 = Exp5[u_off + 1 + sb_i * 2]; uq1 = Exp5[u_off + 2 + sb_i * 2];
+    var sb: u32 = lane;
+    while sb < 36 {
+        let gb: u32 = w_sm + sb * 9;
+        let gd: u32 = sRow[gb];
+        var sub: u32 = 0;
+        while sub < 4 {
+            let q0: u32 = sRow[gb + 1 + sub * 2];
+            let q1: u32 = sRow[gb + 2 + sub * 2];
+            let p0: u32 = sPair[q0 & 255]; let p1: u32 = sPair[(q0 >> 8) & 255]; let p2: u32 = sPair[(q0 >> 16) & 255]; let p3: u32 = sPair[(q0 >> 24) & 255];
+            let p4: u32 = sPair[q1 & 255]; let p5: u32 = sPair[(q1 >> 8) & 255]; let p6: u32 = sPair[(q1 >> 16) & 255]; let p7: u32 = sPair[(q1 >> 24) & 255];
+            let w0: u32 = (p0 & 255) | ((p1 & 255) << 8) | ((p2 & 255) << 16) | ((p3 & 255) << 24);
+            let w1: u32 = (p4 & 255) | ((p5 & 255) << 8) | ((p6 & 255) << 16) | ((p7 & 255) << 24);
+            let w2: u32 = (p0 >> 8)  | ((p1 >> 8)  << 8) | ((p2 >> 8)  << 16) | ((p3 >> 8)  << 24);
+            let w3: u32 = (p4 >> 8)  | ((p5 >> 8)  << 8) | ((p6 >> 8)  << 16) | ((p7 >> 8)  << 24);
+            let g16: u32 = sb * 4 + sub;
+            let xb: u32 = g16 * 4;
+            let dp: i32 = gpu_dp4a(w0, sXq[xb + 0]) + gpu_dp4a(w1, sXq[xb + 1]) + gpu_dp4a(w2, sXq[xb + 2]) + gpu_dp4a(w3, sXq[xb + 3]);
+            ag = ag + (dp as f32) * (sU8[(gd >> (sub * 8)) & 255] * sXd[g16]);
+            sub = sub + 1;
         }
-        let gsc: f32 = Ue4m3[(gd >> sh) & 255];
-        let usc: f32 = Ue4m3[(ud >> sh) & 255];
-        let xb: u32 = sub * 16;
-        var gdot: f32 = 0.0; var udot: f32 = 0.0;
-        var j: u32 = 0;
-        while j < 4 {
-            let bsh: u32 = j * 8;
-            let x_lo: f32 = X_in[xb + j];
-            let x_hi: f32 = X_in[xb + 8 + j];
-            gdot = gdot + ink2_nvfp4((gq0 >> bsh) & 15) * x_lo + ink2_nvfp4((gq0 >> (bsh + 4)) & 15) * x_hi;
-            udot = udot + ink2_nvfp4((uq0 >> bsh) & 15) * x_lo + ink2_nvfp4((uq0 >> (bsh + 4)) & 15) * x_hi;
-            let x_lo2: f32 = X_in[xb + 4 + j];
-            let x_hi2: f32 = X_in[xb + 12 + j];
-            gdot = gdot + ink2_nvfp4((gq1 >> bsh) & 15) * x_lo2 + ink2_nvfp4((gq1 >> (bsh + 4)) & 15) * x_hi2;
-            udot = udot + ink2_nvfp4((uq1 >> bsh) & 15) * x_lo2 + ink2_nvfp4((uq1 >> (bsh + 4)) & 15) * x_hi2;
-            j = j + 1;
-        }
-        ag = ag + gdot * gsc;
-        au = au + udot * usc;
-        sub = sub + 32;
+        sb = sb + 32;
     }
     let g_val: f32 = gpu_subgroup_add(ag) * sg;
+    gpu_barrier();
+
+    // 2. 128-bit UVec4 coalesced load of Up row (81 UVec4 = 324 u32) into sRow
+    let u_row4: u32 = eb4 + 93312 + row * 81;
+    if bank == 0 {
+        v0 = Exp0[u_row4 + lane]; v1 = Exp0[u_row4 + 32 + lane];
+        if lane < 17 { v2 = Exp0[u_row4 + 64 + lane]; }
+    } else if bank == 1 {
+        v0 = Exp1[u_row4 + lane]; v1 = Exp1[u_row4 + 32 + lane];
+        if lane < 17 { v2 = Exp1[u_row4 + 64 + lane]; }
+    } else if bank == 2 {
+        v0 = Exp2[u_row4 + lane]; v1 = Exp2[u_row4 + 32 + lane];
+        if lane < 17 { v2 = Exp2[u_row4 + 64 + lane]; }
+    } else if bank == 3 {
+        v0 = Exp3[u_row4 + lane]; v1 = Exp3[u_row4 + 32 + lane];
+        if lane < 17 { v2 = Exp3[u_row4 + 64 + lane]; }
+    } else if bank == 4 {
+        v0 = Exp4[u_row4 + lane]; v1 = Exp4[u_row4 + 32 + lane];
+        if lane < 17 { v2 = Exp4[u_row4 + 64 + lane]; }
+    } else {
+        v0 = Exp5[u_row4 + lane]; v1 = Exp5[u_row4 + 32 + lane];
+        if lane < 17 { v2 = Exp5[u_row4 + 64 + lane]; }
+    }
+    sRow[o0] = v0.x; sRow[o0 + 1] = v0.y; sRow[o0 + 2] = v0.z; sRow[o0 + 3] = v0.w;
+    sRow[o1] = v1.x; sRow[o1 + 1] = v1.y; sRow[o1 + 2] = v1.z; sRow[o1 + 3] = v1.w;
+    if lane < 17 {
+        let o2: u32 = w_sm + 256 + lane * 4;
+        sRow[o2] = v2.x; sRow[o2 + 1] = v2.y; sRow[o2 + 2] = v2.z; sRow[o2 + 3] = v2.w;
+    }
+    gpu_barrier();
+
+    var au: f32 = 0.0;
+    sb = lane;
+    while sb < 36 {
+        let ub: u32 = w_sm + sb * 9;
+        let ud: u32 = sRow[ub];
+        var sub: u32 = 0;
+        while sub < 4 {
+            let q0: u32 = sRow[ub + 1 + sub * 2];
+            let q1: u32 = sRow[ub + 2 + sub * 2];
+            let p0: u32 = sPair[q0 & 255]; let p1: u32 = sPair[(q0 >> 8) & 255]; let p2: u32 = sPair[(q0 >> 16) & 255]; let p3: u32 = sPair[(q0 >> 24) & 255];
+            let p4: u32 = sPair[q1 & 255]; let p5: u32 = sPair[(q1 >> 8) & 255]; let p6: u32 = sPair[(q1 >> 16) & 255]; let p7: u32 = sPair[(q1 >> 24) & 255];
+            let w0: u32 = (p0 & 255) | ((p1 & 255) << 8) | ((p2 & 255) << 16) | ((p3 & 255) << 24);
+            let w1: u32 = (p4 & 255) | ((p5 & 255) << 8) | ((p6 & 255) << 16) | ((p7 & 255) << 24);
+            let w2: u32 = (p0 >> 8)  | ((p1 >> 8)  << 8) | ((p2 >> 8)  << 16) | ((p3 >> 8)  << 24);
+            let w3: u32 = (p4 >> 8)  | ((p5 >> 8)  << 8) | ((p6 >> 8)  << 16) | ((p7 >> 8)  << 24);
+            let g16: u32 = sb * 4 + sub;
+            let xb: u32 = g16 * 4;
+            let dp: i32 = gpu_dp4a(w0, sXq[xb + 0]) + gpu_dp4a(w1, sXq[xb + 1]) + gpu_dp4a(w2, sXq[xb + 2]) + gpu_dp4a(w3, sXq[xb + 3]);
+            au = au + (dp as f32) * (sU8[(ud >> (sub * 8)) & 255] * sXd[g16]);
+            sub = sub + 1;
+        }
+        sb = sb + 32;
+    }
     let u_val: f32 = gpu_subgroup_add(au) * su;
+
     if lane == 0 {
-        // Softcapped SwiGLU: 4*tanh(g/4) * sigmoid(g) * 25*tanh(u/25)
         let gc: f32 = 4.0 * ink2_tanh(g_val * 0.25);
         let uc: f32 = 25.0 * ink2_tanh(u_val * 0.04);
         Mid[k * 1152 + row] = (gc / (1.0 + exp(-g_val))) * uc;
     }
 }
 
-// 12. 6-Bank Tiered NVFP4 MoE Down + Weighted Sum across Top-8 -> Out[2304]
+// 12. 6-Bank Tiered NVFP4 MoE Down + Weighted Sum across Top-8 (DP4A + sPair[256] + SMEM Mid_q8 + coalesced sRow!)
 //     Dispatch: (576, 1, 1); wg_x = 128 (4 rows/WG x 576 WGs = 2304 rows)
 fn ink2_moe_nvfp4_dn(
-    Mid: const f32[:],       // [8 * 1152]
+    Mid_q8: const u32[:],    // [8 * 288] (8 * 1152 / 4)
+    Mid_d: const f32[:],     // [8 * 72]  (8 * 1152 / 16)
     Top_ids: const u32[:],   // [8]
     Top_w: const f32[:],     // [8]
     SlotMap: const u32[:],   // [24 * 128]
     Exp0: const u32[:], Exp1: const u32[:], Exp2: const u32[:], Exp3: const u32[:],
     Exp4: const u32[:], Exp5: const u32[:],
     Ue4m3: const f32[:],     // [256]
+    PairLut: const u32[:],   // [256]
     cfg: const u32[:],       // [layer]
     Out: f32[:]              // [2304]
 ) {
@@ -807,65 +979,89 @@ fn ink2_moe_nvfp4_dn(
     let wy: u32 = lx >> 5;
     let lane: u32 = lx & 31;
     let row: u32 = gpu_wg_x() * 4 + wy;
-    if row >= 2304 { return; }
+
+    var sU8: f32[256] = [0.0; 256];
+    var sPair: u32[256] = [0; 256];
+    var sMq: u32[288] = [0; 288];
+    var sMd: f32[72] = [0.0; 72];
+    var sRow: u32[648] = [0; 648]; // 4 warps x 162 u32 = 2,592 B
+
+    sU8[lx] = Ue4m3[lx]; sU8[lx + 128] = Ue4m3[lx + 128];
+    sPair[lx] = PairLut[lx]; sPair[lx + 128] = PairLut[lx + 128];
+    gpu_barrier();
 
     let l: u32 = cfg[0];
-    let blob_u32: u32 = 1119748;
+    let w_sm: u32 = wy * 162;
     var tot_out: f32 = 0.0;
 
     var k: u32 = 0;
     while k < 8 {
+        let mq_base: u32 = k * 288;
+        let md_base: u32 = k * 72;
+        var mi: u32 = lx;
+        while mi < 288 { sMq[mi] = Mid_q8[mq_base + mi]; mi = mi + 128; }
+        if lx < 72 { sMd[lx] = Mid_d[md_base + lx] * 0.5; }
+
         let eid: u32 = Top_ids[k];
         let tw: f32 = Top_w[k];
         let sm: u32 = SlotMap[l * 128 + eid];
         let bank: u32 = sm >> 16;
         let lslot: u32 = sm & 65535;
-        let eb: u32 = lslot * blob_u32;
-        let d_row: u32 = eb + 746496 + row * 162; // 18 SB * 9 u32 = 162 u32/row
+        let eb: u32 = lslot * 1119748;
+        let d_row: u32 = eb + 746496 + row * 162;
 
-        var sd: f32 = 0.0;
-        if bank == 0 { sd = uintBitsToFloat(Exp0[eb + 1119746]); }
-        else if bank == 1 { sd = uintBitsToFloat(Exp1[eb + 1119746]); }
-        else if bank == 2 { sd = uintBitsToFloat(Exp2[eb + 1119746]); }
-        else if bank == 3 { sd = uintBitsToFloat(Exp3[eb + 1119746]); }
-        else if bank == 4 { sd = uintBitsToFloat(Exp4[eb + 1119746]); }
-        else { sd = uintBitsToFloat(Exp5[eb + 1119746]); }
-
-        // 18 superblocks x 4 sub-blocks = 72 sub-blocks
-        let mb: u32 = k * 1152;
-        var ad: f32 = 0.0;
-        var sub: u32 = lane;
-        while sub < 72 {
-            let sb: u32 = sub >> 2;
-            let sb_i: u32 = sub & 3;
-            let sh: u32 = sb_i * 8;
-            let d_off: u32 = d_row + sb * 9;
-            var dd: u32 = 0; var dq0: u32 = 0; var dq1: u32 = 0;
-            if bank == 0 { dd = Exp0[d_off]; dq0 = Exp0[d_off + 1 + sb_i * 2]; dq1 = Exp0[d_off + 2 + sb_i * 2]; }
-            else if bank == 1 { dd = Exp1[d_off]; dq0 = Exp1[d_off + 1 + sb_i * 2]; dq1 = Exp1[d_off + 2 + sb_i * 2]; }
-            else if bank == 2 { dd = Exp2[d_off]; dq0 = Exp2[d_off + 1 + sb_i * 2]; dq1 = Exp2[d_off + 2 + sb_i * 2]; }
-            else if bank == 3 { dd = Exp3[d_off]; dq0 = Exp3[d_off + 1 + sb_i * 2]; dq1 = Exp3[d_off + 2 + sb_i * 2]; }
-            else if bank == 4 { dd = Exp4[d_off]; dq0 = Exp4[d_off + 1 + sb_i * 2]; dq1 = Exp4[d_off + 2 + sb_i * 2]; }
-            else { dd = Exp5[d_off]; dq0 = Exp5[d_off + 1 + sb_i * 2]; dq1 = Exp5[d_off + 2 + sb_i * 2]; }
-            let dsc: f32 = Ue4m3[(dd >> sh) & 255];
-            let xb: u32 = mb + sub * 16;
-            var ddot: f32 = 0.0;
-            var j: u32 = 0;
-            while j < 4 {
-                let bsh: u32 = j * 8;
-                ddot = ddot + ink2_nvfp4((dq0 >> bsh) & 15) * Mid[xb + j]
-                            + ink2_nvfp4((dq0 >> (bsh + 4)) & 15) * Mid[xb + 8 + j]
-                            + ink2_nvfp4((dq1 >> bsh) & 15) * Mid[xb + 4 + j]
-                            + ink2_nvfp4((dq1 >> (bsh + 4)) & 15) * Mid[xb + 12 + j];
-                j = j + 1;
+        if row < 2304 {
+            var wi: u32 = lane;
+            while wi < 162 {
+                var wv: u32 = 0;
+                if bank == 0 { wv = Exp0[d_row + wi]; }
+                else if bank == 1 { wv = Exp1[d_row + wi]; }
+                else if bank == 2 { wv = Exp2[d_row + wi]; }
+                else if bank == 3 { wv = Exp3[d_row + wi]; }
+                else if bank == 4 { wv = Exp4[d_row + wi]; }
+                else { wv = Exp5[d_row + wi]; }
+                sRow[w_sm + wi] = wv;
+                wi = wi + 32;
             }
-            ad = ad + ddot * dsc;
-            sub = sub + 32;
         }
-        tot_out = tot_out + gpu_subgroup_add(ad) * (sd * tw);
+        gpu_barrier();
+
+        if row < 2304 {
+            var sd: f32 = 0.0;
+            if bank == 0 { sd = uintBitsToFloat(Exp0[eb + 1119746]); }
+            else if bank == 1 { sd = uintBitsToFloat(Exp1[eb + 1119746]); }
+            else if bank == 2 { sd = uintBitsToFloat(Exp2[eb + 1119746]); }
+            else if bank == 3 { sd = uintBitsToFloat(Exp3[eb + 1119746]); }
+            else if bank == 4 { sd = uintBitsToFloat(Exp4[eb + 1119746]); }
+            else { sd = uintBitsToFloat(Exp5[eb + 1119746]); }
+
+            var ad: f32 = 0.0;
+            if lane < 18 {
+                let db: u32 = w_sm + lane * 9;
+                let dd: u32 = sRow[db];
+                var sub: u32 = 0;
+                while sub < 4 {
+                    let q0: u32 = sRow[db + 1 + sub * 2];
+                    let q1: u32 = sRow[db + 2 + sub * 2];
+                    let p0: u32 = sPair[q0 & 255]; let p1: u32 = sPair[(q0 >> 8) & 255]; let p2: u32 = sPair[(q0 >> 16) & 255]; let p3: u32 = sPair[(q0 >> 24) & 255];
+                    let p4: u32 = sPair[q1 & 255]; let p5: u32 = sPair[(q1 >> 8) & 255]; let p6: u32 = sPair[(q1 >> 16) & 255]; let p7: u32 = sPair[(q1 >> 24) & 255];
+                    let w0: u32 = (p0 & 255) | ((p1 & 255) << 8) | ((p2 & 255) << 16) | ((p3 & 255) << 24);
+                    let w1: u32 = (p4 & 255) | ((p5 & 255) << 8) | ((p6 & 255) << 16) | ((p7 & 255) << 24);
+                    let w2: u32 = (p0 >> 8)  | ((p1 >> 8)  << 8) | ((p2 >> 8)  << 16) | ((p3 >> 8)  << 24);
+                    let w3: u32 = (p4 >> 8)  | ((p5 >> 8)  << 8) | ((p6 >> 8)  << 16) | ((p7 >> 8)  << 24);
+                    let g16: u32 = lane * 4 + sub;
+                    let xb: u32 = g16 * 4;
+                    let dp: i32 = gpu_dp4a(w0, sMq[xb + 0]) + gpu_dp4a(w1, sMq[xb + 1]) + gpu_dp4a(w2, sMq[xb + 2]) + gpu_dp4a(w3, sMq[xb + 3]);
+                    ad = ad + (dp as f32) * (sU8[(dd >> (sub * 8)) & 255] * sMd[g16]);
+                    sub = sub + 1;
+                }
+            }
+            tot_out = tot_out + gpu_subgroup_add(ad) * (sd * tw);
+        }
+        gpu_barrier();
         k = k + 1;
     }
-    if lane == 0 { Out[row] = tot_out; }
+    if row < 2304 && lane == 0 { Out[row] = tot_out; }
 }
 
 // 13. Argmax P1 (64 WGs x 128 threads over V logits)

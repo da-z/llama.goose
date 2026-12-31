@@ -30,6 +30,8 @@ import vk_compute from "da-z/goose-gpu@v0.1.0";
 import llama_shaders from "../gpu";
 import puli_shaders from "../gpu/puli";
 import inkling2_shaders from "../gpu/inkling2";
+import inkling2_b8_shaders from "../gpu/inkling2_b8";
+import ink2_df2_shaders from "../gpu/ink2_df2";
 import pups_shaders from "../gpu/pups";
 import pups_b8_shaders from "../gpu/pups_b8";
 import qwen_df2_shaders from "../gpu/qwen_df2";
@@ -1834,7 +1836,7 @@ fn main() {
     if basalt_is_magic(hdr) {
         goose_file_close(peek_fd);
         if basalt_is_inkling2(model_path) {
-            let _ = run_inkling2_gpu(model_path, user_prompt, has_prompt, n_gen, max_seq_arg, serve_port);
+            let _ = run_inkling2_gpu(model_path, user_prompt, has_prompt, n_gen, max_seq_arg, has_dflash, do_profile, serve_port, route_prior);
             return;
         }
         let _ = run_basalt_gpu(model_path, user_prompt, has_prompt, n_gen, max_seq_arg, has_dflash, use_mtp, mtp_th, prof_path, has_prof, do_profile, serve_port, route_prior, route_tail_skip, cpu_moe_max_t);
