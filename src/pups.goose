@@ -12,7 +12,7 @@ import file_io;
 import qwen_df2;
 import server;
 import honk from "da-z/honk@v0.4.1";
-import vk_compute from "da-z/goose-gpu@v0.1.0";
+import vk_compute from "da-z/goose-gpu@v0.2.0";
 import pups_shaders from "../gpu/pups";
 import pups_b8_shaders from "../gpu/pups_b8";
 import qwen_df2_shaders from "../gpu/qwen_df2";

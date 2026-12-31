@@ -11,7 +11,7 @@ import gguf;
 import dflash2;
 import honk from "da-z/honk@v0.4.1";
 import server;
-import vk_compute from "da-z/goose-gpu@v0.1.0";
+import vk_compute from "da-z/goose-gpu@v0.2.0";
 import puli_shaders from "../gpu/puli";
 
 fn puli_pipe_tq1g(B: i64) -> i64 {

@@ -18,7 +18,7 @@ import qwen_df2;
 import qwen_mtp;
 import server;
 import honk from "da-z/honk@v0.4.1";
-import vk_compute from "da-z/goose-gpu@v0.1.0";
+import vk_compute from "da-z/goose-gpu@v0.2.0";
 import pups_shaders from "../gpu/pups";
 import pups_b8_shaders from "../gpu/pups_b8";
 import basalt_shaders from "../gpu/basalt";
@@ -28,7 +28,7 @@ import pups_b8_ptx from "../gpu/pups_b8_ptx";
 import basalt_ptx from "../gpu/basalt_ptx";
 import basalt_fp4_ptx from "../gpu/basalt_fp4_ptx";
 import qwen_df2_ptx from "../gpu/qwen_df2_ptx";
-import tensor from "da-z/goose-tensor@v0.1.0";
+import tensor from "da-z/goose-tensor@v0.2.0";
 
 struct DenseIdxEntry {
     name_off: i64,

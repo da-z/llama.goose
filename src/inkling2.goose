@@ -17,7 +17,7 @@ import basalt_fmt;
 import basalt;
 import server;
 import honk from "da-z/honk@v0.4.1";
-import vk_compute from "da-z/goose-gpu@v0.1.0";
+import vk_compute from "da-z/goose-gpu@v0.2.0";
 import inkling2_shaders from "../gpu/inkling2";
 import inkling2_ptx from "../gpu/inkling2_ptx";
 import inkling2_b8_shaders from "../gpu/inkling2_b8";

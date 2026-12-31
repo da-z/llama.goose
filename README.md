@@ -7,7 +7,7 @@ A clean-room, AnTT-verified LLM inference engine written in pure [Goose](https:/
 
 **Website:** [da-z.github.io/llama.goose](https://da-z.github.io/llama.goose/) · **Releases:** [github.com/da-z/llama.goose/releases](https://github.com/da-z/llama.goose/releases)
 
-`llama.goose` imports [`honk`](https://github.com/da-z/honk) (`da-z/honk@v0.4.1`) for its OpenAI-compatible HTTP/SSE server and bundled Inertia.js v3 Web UI (`--ui`), `vk_compute` from [`goose-gpu`](https://github.com/da-z/goose-gpu) (`da-z/goose-gpu@v0.1.0`) for vendor-agnostic Vulkan 1.4 and native Apple Silicon Metal compute, and `tensor` from [`goose-tensor`](https://github.com/da-z/goose-tensor) (`da-z/goose-tensor@v0.1.0`) for dual-target cooperative-matrix and DP4A GEMM kernels directly as Goose packages. The `upstream/goose-antt` and `upstream/rattle` submodules are only needed to re-run AnTT formal proofs (`goose-antt verify core`) or recompile SPIR-V and Metal MSL shaders (`goose-antt compile-gpu [--target metal]`).
+`llama.goose` imports [`honk`](https://github.com/da-z/honk) (`da-z/honk@v0.4.1`) for its OpenAI-compatible HTTP/SSE server and bundled Inertia.js v3 Web UI (`--ui`), `vk_compute` from [`goose-gpu`](https://github.com/da-z/goose-gpu) (`da-z/goose-gpu@v0.2.0`) for vendor-agnostic Vulkan 1.4 and native Apple Silicon Metal compute, and `tensor` from [`goose-tensor`](https://github.com/da-z/goose-tensor) (`da-z/goose-tensor@v0.2.0`) for dual-target cooperative-matrix and DP4A GEMM kernels directly as Goose packages. The `upstream/goose-antt` and `upstream/rattle` submodules are only needed to re-run AnTT formal proofs (`goose-antt verify core`) or recompile SPIR-V and Metal MSL shaders (`goose-antt compile-gpu [--target metal]`).
 
 ## Supported formats and backends
 
