@@ -1541,19 +1541,29 @@ fn run_inkling2_gpu(
 
             if serve_port > 0 {
                 if !srv_next_chat(eng, srv_ctx, srv, srv_msgs, srv_req_max) { break; }
-                prompt.push(200002); prompt.push(200004);
-                bsl_encode_prompt_idx(tok_idx, "Thinking effort level: 0", prompt);
-                prompt.push(200010);
+                var effort_emitted = false;
                 for mi in 0..srv_msgs.roles.len {
                     let r = srv_msgs.roles[mi];
                     let mo = srv_msgs.offs[mi];
                     let ml = srv_msgs.lens[mi];
+                    if !effort_emitted && r != 0 {
+                        prompt.push(200002); prompt.push(200004);
+                        bsl_encode_prompt_idx(tok_idx, "Thinking effort level: 0", prompt);
+                        prompt.push(200010);
+                        effort_emitted = true;
+                    }
                     if r == 0 { prompt.push(200002); }
                     else if r == 1 { prompt.push(200000); }
                     else if r == 2 { prompt.push(200001); }
                     else { prompt.push(200003); }
                     prompt.push(200004);
                     bsl_encode_prompt_idx(tok_idx, srv_msgs.text[mo..(mo + ml)], prompt);
+                    prompt.push(200010);
+                    if r == 2 { prompt.push(200006); }
+                }
+                if !effort_emitted {
+                    prompt.push(200002); prompt.push(200004);
+                    bsl_encode_prompt_idx(tok_idx, "Thinking effort level: 0", prompt);
                     prompt.push(200010);
                 }
                 prompt.push(200001); prompt.push(200004);
@@ -1599,10 +1609,10 @@ fn run_inkling2_gpu(
             // 2. DFlash-2 Speculative Decode Loop (draft 7 -> verify 8 -> accept 1..8 -> commit taps)
             let t_dec0 = clock_ns();
             var gen_toks: u32[>..] = [];
-            var hit_eos = (anchor == 200006 || anchor == 200010 || anchor == 199999);
+            var hit_eos = (anchor == 200006 || anchor == 199999);
             if !hit_eos {
                 gen_toks.push(anchor);
-                if serve_port > 0 {
+                if serve_port > 0 && anchor < 200000 {
                     srv_piece.resize(0, 0);
                     bsl_append_token(vocab_raw, tok_off, tok_len, anchor, srv_piece);
                     let _ = srv_emit_piece(srv_ctx, srv, "content", srv_piece);
@@ -1666,24 +1676,32 @@ fn run_inkling2_gpu(
                 // Emit newly accepted tokens: cand_b8[1..n_acc-1] + next_anchor
                 for b in 1..n_acc {
                     let nt = cand_b8[b];
-                    if nt == 200006 || nt == 200010 || nt == 199999 { hit_eos = true; break; }
+                    if nt == 200006 || nt == 199999 { hit_eos = true; break; }
                     if gen_toks.len >= n_gen { break; }
                     gen_toks.push(nt);
                     if serve_port > 0 {
-                        srv_piece.resize(0, 0);
-                        bsl_append_token(vocab_raw, tok_off, tok_len, nt, srv_piece);
-                        if !srv_emit_piece(srv_ctx, srv, "content", srv_piece) { hit_eos = true; break; }
+                        if nt == 200010 {
+                            if !srv_emit_piece(srv_ctx, srv, "content", "\n\n") { hit_eos = true; break; }
+                        } else if nt < 200000 {
+                            srv_piece.resize(0, 0);
+                            bsl_append_token(vocab_raw, tok_off, tok_len, nt, srv_piece);
+                            if !srv_emit_piece(srv_ctx, srv, "content", srv_piece) { hit_eos = true; break; }
+                        }
                     }
                 }
                 if !hit_eos && gen_toks.len < n_gen {
-                    if next_anchor == 200006 || next_anchor == 200010 || next_anchor == 199999 {
+                    if next_anchor == 200006 || next_anchor == 199999 {
                         hit_eos = true;
                     } else {
                         gen_toks.push(next_anchor);
                         if serve_port > 0 {
-                            srv_piece.resize(0, 0);
-                            bsl_append_token(vocab_raw, tok_off, tok_len, next_anchor, srv_piece);
-                            if !srv_emit_piece(srv_ctx, srv, "content", srv_piece) { hit_eos = true; }
+                            if next_anchor == 200010 {
+                                if !srv_emit_piece(srv_ctx, srv, "content", "\n\n") { hit_eos = true; }
+                            } else if next_anchor < 200000 {
+                                srv_piece.resize(0, 0);
+                                bsl_append_token(vocab_raw, tok_off, tok_len, next_anchor, srv_piece);
+                                if !srv_emit_piece(srv_ctx, srv, "content", srv_piece) { hit_eos = true; }
+                            }
                         }
                     }
                 }
@@ -1695,7 +1713,11 @@ fn run_inkling2_gpu(
                 srv_finish_chat(eng, srv_ctx, srv, hit_eos, prompt.len, gen_toks.len, gen_toks.len, pf_ms as f64, dec_ms as f64);
             } else {
                 var out_txt: u8[>..] = [];
-                for i in 0..gen_toks.len { bsl_append_token(vocab_raw, tok_off, tok_len, gen_toks[i], out_txt); }
+                for i in 0..gen_toks.len {
+                    let gt = gen_toks[i];
+                    if gt == 200010 { format(out_txt, "\n\n"); }
+                    else if gt < 200000 { bsl_append_token(vocab_raw, tok_off, tok_len, gt, out_txt); }
+                }
                 print(out_txt);
                 let dec_cnt = if gen_toks.len > 1 { gen_toks.len - 1 } else { 1 };
                 let tps = if dec_ms > 0 { ((dec_cnt as f64) * 1000.0) / (dec_ms as f64) } else { 0.0 };

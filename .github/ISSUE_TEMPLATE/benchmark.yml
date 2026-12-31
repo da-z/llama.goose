@@ -1,0 +1,48 @@
+name: Submit Community Benchmark
+description: Submit a `llama-goose bench --community` result for the community leaderboard (AMD, NVIDIA, Intel, Apple Silicon, or CPU).
+title: "[Bench] <GPU or CPU> — <Model>"
+labels: ["benchmark"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Run the standardized benchmark suite and paste the output below:
+
+        ```bash
+        # Vulkan GPU (AMD / NVIDIA / Intel) or Apple Metal:
+        llama-goose bench --community --model /path/to/model.basalt --max-seq 8192
+
+        # With DFlash-2 or MTP-4 (when applicable):
+        llama-goose bench --community --model /path/to/model.basalt --dflash /path/to/model.basalt --route-prior 0.8 --max-seq 16384
+
+        # CPU-only:
+        llama-goose bench --community --cpu --model /path/to/model.gguf
+        ```
+
+        Each run measures `prefill`, `conversation`, `structured`, and `prose` decode speeds and prints a `COMMUNITY ROW:` JSON block.
+  - type: textarea
+    id: community_json
+    attributes:
+      label: COMMUNITY ROW JSON
+      description: Paste the JSON block printed after `COMMUNITY ROW:`.
+      placeholder: |
+        {
+          "submitter": "your-github-handle",
+          "date": "2026-12-31",
+          "engine": "llama.goose",
+          ...
+        }
+      render: json
+    validations:
+      required: true
+  - type: input
+    id: driver
+    attributes:
+      label: GPU Driver / Vulkan / OS Notes (optional)
+      description: Especially helpful for AMD (e.g. Mesa RADV 25.x / AMDVLK, kernel version) or Intel Arc / Apple macOS version.
+      placeholder: "Mesa RADV 25.1, Linux 6.14, PCIe 5.0 x16"
+  - type: textarea
+    id: notes
+    attributes:
+      label: Extra Notes (optional)
+      description: Any flags used (`--route-prior`, `--cpu-moe`, power limit, etc.) or full Markdown table.

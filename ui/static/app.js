@@ -75,7 +75,48 @@
   function modelSupportsThinking(m) {
     if (!m) return false;
     const s = `${m.id || ""} ${m.name || ""} ${m.quant || ""}`.toLowerCase();
-    return /qwen4|qwen3|pups|deepseek|qwq|r1|think|reason/.test(s);
+    return /qwen4|qwen3|pups|inkling|deepseek|qwq|r1|think|reason/.test(s);
+  }
+
+  function modelSupportsTools(m) {
+    if (!m) return false;
+    const s = `${m.id || ""} ${m.name || ""}`.toLowerCase();
+    return !/smollm|135m/.test(s);
+  }
+
+  function renderModelDetailCardHtml(m) {
+    if (!m) return "";
+    const hasImg = typeof modelSupportsVision === "function" ? modelSupportsVision(m) : /qwen4|vl|vision|inkling/i.test(`${m.id} ${m.name}`);
+    const hasReason = modelSupportsThinking(m);
+    const hasTools = modelSupportsTools(m);
+    const hasSpec = Boolean(m.drafter && m.drafter !== "None");
+    const capRow = (ico, lbl, ok) => `
+      <div class="pop-det-cap ${ok ? "ok" : "no"}">
+        <span class="pop-det-cap-l">${ico}<span>${lbl}</span></span>
+        <span class="pop-det-cap-r">${ok ? "✓" : "—"}</span>
+      </div>`;
+    const icoImg = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35"><rect x="2" y="2.5" width="12" height="11" rx="1.8"/><circle cx="5.7" cy="6.2" r="1.1"/><path d="M2.5 11.5l3.2-3 2.5 2.4 2.2-2 3.1 2.8"/></svg>';
+    const icoReason = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35"><path d="M8 2.2a4.3 4.3 0 0 0-2.5 7.8v1.5h5V10A4.3 4.3 0 0 0 8 2.2z"/><path d="M6.2 13.5h3.6"/></svg>';
+    const icoTools = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35"><rect x="2" y="2.5" width="12" height="11" rx="1.8"/><path d="M5 6.2l2 1.8-2 1.8M8.5 9.8h2.5"/></svg>';
+    const icoSpec = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35"><path d="M9.2 1.8L3.8 9h4.1l-1.1 5.2L12.2 7H8.1l1.1-5.2z"/></svg>';
+    return `
+      <div class="pop-det-hdr">
+        <span class="pop-ico ${m.loaded ? "live" : ""}">✦</span>
+        <span class="pop-det-title">${esc(m.name)}</span>
+      </div>
+      <div class="pop-det-meta">
+        <div class="pop-det-kv"><span>Format</span><span class="pop-det-val">${esc(m.quant || "—")}</span></div>
+        <div class="pop-det-kv"><span>Context</span><span class="pop-det-val mono">${Number(m.context || 0).toLocaleString()}</span></div>
+        <div class="pop-det-kv"><span>Max output</span><span class="pop-det-val mono">${Number(m.output || 0).toLocaleString()}</span></div>
+        ${hasSpec ? `<div class="pop-det-kv"><span>Drafter</span><span class="pop-det-val">${esc(m.drafter)}</span></div>` : ""}
+      </div>
+      <div class="pop-det-div"></div>
+      <div class="pop-det-caps">
+        ${capRow(icoImg, "Image", hasImg)}
+        ${capRow(icoReason, "Reasoning", hasReason)}
+        ${capRow(icoTools, "Tools", hasTools)}
+        ${capRow(icoSpec, "Speculative", hasSpec)}
+      </div>`;
   }
 
   function getThinkingLevel(modelId) {
@@ -2530,6 +2571,7 @@
         <div class="pop-foot">
           ${popFootHtml}
         </div>
+        <div class="pop-detail-card" id="model-detail-card" hidden></div>
       </div>` : "";
 
     return `
@@ -3614,7 +3656,32 @@
       });
     });
 
+    const popEl = document.getElementById("model-popover");
+    const detCard = document.getElementById("model-detail-card");
+    const showModelDetail = (btn, mid) => {
+      if (!popEl || !detCard) return;
+      const m = getModels().find((x) => x.id === mid);
+      if (!m) { detCard.hidden = true; return; }
+      detCard.innerHTML = renderModelDetailCardHtml(m);
+      detCard.hidden = false;
+      const pr = popEl.getBoundingClientRect();
+      const br = btn.getBoundingClientRect();
+      const cw = detCard.offsetWidth || 248;
+      const ch = detCard.offsetHeight || 220;
+      const placeLeft = (pr.right + 8 + cw > window.innerWidth - 8) && (pr.left - 8 - cw >= 8);
+      detCard.style.left = placeLeft ? `${-cw - 8}px` : `${pr.width + 8}px`;
+      const rawTop = br.top - pr.top - 8;
+      const maxTop = Math.max(0, window.innerHeight - pr.top - ch - 12);
+      const minTop = 12 - pr.top;
+      detCard.style.top = `${Math.round(Math.max(minTop, Math.min(maxTop, rawTop)))}px`;
+    };
+    if (popEl && detCard) {
+      popEl.addEventListener("mouseleave", () => { detCard.hidden = true; });
+    }
+
     document.querySelectorAll("[data-pick-model]").forEach((btn) => {
+      btn.addEventListener("mouseenter", () => showModelDetail(btn, btn.getAttribute("data-pick-model")));
+      btn.addEventListener("focus", () => showModelDetail(btn, btn.getAttribute("data-pick-model")));
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
         const mid = btn.getAttribute("data-pick-model");

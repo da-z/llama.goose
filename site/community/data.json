@@ -1,0 +1,30 @@
+[
+  {
+    "submitter": "da-z",
+    "date": "2026-12-31",
+    "engine": "llama.goose",
+    "engine_version": "0.1.0",
+    "preset": "community-1",
+    "model": "Inkling-2-Mini-NVFP4.basalt",
+    "backend": "Vulkan 1.4",
+    "os": "Linux",
+    "cpu": "AMD Ryzen 7 9800X3D 8-Core Processor",
+    "threads": 16,
+    "ram_gib": 61,
+    "gpu": {
+      "name": "NVIDIA GeForce RTX 5080",
+      "vram_gib": 16,
+      "power_w": 360,
+      "pcie": "5.0 x16"
+    },
+    "prompt_tokens": 647,
+    "gen_tokens": 128,
+    "prefill_tps": 167.9,
+    "ttft_ms": 3854.0,
+    "conversation": { "tps": 34.5, "accept_pct": 16.7, "draft": 2.17 },
+    "structured": { "tps": 131.9, "accept_pct": 68.8, "draft": 5.82 },
+    "prose": { "tps": 52.4, "accept_pct": 16.2, "draft": 2.13 },
+    "decode_tps": 73.0,
+    "notes": "DFlash-2 · --route-prior 0.8 · --max-seq 8192"
+  }
+]
