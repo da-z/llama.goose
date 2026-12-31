@@ -81,6 +81,11 @@ fn rd_f32(raw: const u8[:], p: i64) -> f32 {
     return f32_from_u32_bits(rd_u32(raw, p));
 }
 
+fn rd_bf16(raw: const u8[:], p: i64) -> f32 {
+    let u = (raw[p] as i64) | ((raw[p + 1] as i64) << 8);
+    return f32_from_u32_bits(u << 16);
+}
+
 // Precompute 65,536-entry IEEE 754 binary16 -> binary32 lookup table (256 KB, < 0.2 ms).
 fn build_f16_lut(lut: f32[>..]&) {
     lut.resize(65536, 0.0);
@@ -346,6 +351,10 @@ fn gguf_decode_vec(raw: const u8[:], m: const GgufModel&, tidx: i64, lut: const 
             let u = raw[base + i * 2] | ((raw[base + i * 2 + 1] as i64) << 8);
             dst[dst_off + i] = lut[u];
         }
+    } else if t.ggml_type == 30 {
+        for i in 0..n {
+            dst[dst_off + i] = rd_bf16(raw, base + i * 2);
+        }
     }
 }
 
@@ -560,6 +569,19 @@ fn gguf_repack_to_q4(
                     vals[j] = (lo - 16) * d;
                     vals[j + 16] = (hi - 16) * d;
                 }
+            } else if t.ggml_type == 7 {
+                // Q5_1: 24 B/block (f16 d, f16 m, u32 qh, 16B qs)
+                let boff = base + (r * n_grps + g) * 24;
+                let d = lut[raw[boff] | ((raw[boff + 1] as i64) << 8)];
+                let m = lut[raw[boff + 2] | ((raw[boff + 3] as i64) << 8)];
+                let qh = rd_u32(raw, boff + 4);
+                for j in 0..16 {
+                    let b = raw[boff + 8 + j] as i64;
+                    let lo = (b & 15) | (((qh >> (j as u32)) & 1) << 4);
+                    let hi = ((b >> 4) & 15) | (((qh >> ((j + 16) as u32)) & 1) << 4);
+                    vals[j] = (lo as f32) * d + m;
+                    vals[j + 16] = (hi as f32) * d + m;
+                }
             } else if t.ggml_type == 8 {
                 // Q8_0: 34 B/block (f16 d, 32 signed i8)
                 let boff = base + (r * n_grps + g) * 34;
@@ -578,6 +600,11 @@ fn gguf_repack_to_q4(
                 let boff = base + (r * K + g * 32) * 4;
                 for j in 0..32 {
                     vals[j] = rd_f32(raw, boff + j * 4);
+                }
+            } else if t.ggml_type == 30 {
+                let boff = base + (r * K + g * 32) * 2;
+                for j in 0..32 {
+                    vals[j] = rd_bf16(raw, boff + j * 2);
                 }
             } else {
                 // Unsupported GGML tensor type: fail closed with zeros instead of reading garbage

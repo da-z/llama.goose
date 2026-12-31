@@ -1198,9 +1198,37 @@ fn run_basalt_gpu(
     let si_exp   = basalt_find_section(bf, "experts");
     let si_gguf  = basalt_find_section(bf, "gguf");
     let si_voc   = basalt_find_section(bf, "tokenizer/vocab.json");
+    let si_mmproj = basalt_find_section(bf, "vision/mmproj");
     if si_dense < 0 || si_didx < 0 || si_di8 < 0 || si_hi8 < 0 || si_hcf8 < 0 || si_exp < 0 || si_gguf < 0 {
         basalt_print_summary(bf, model_path);
-        print("llama.goose [basalt]: model is not Qwen4-35B-A3B NVFP4 layout (missing dense_i8/hc_fp8/head_i8/experts)");
+        if si_mmproj >= 0 {
+            var vm: u8[>..] = [];
+            format(vm, "  vision/mmproj detected: ", (bf.sections[si_mmproj].bytes / 1048576), " MiB");
+            print(vm);
+        }
+        if si_gguf >= 0 {
+            var g_hdr: u8[>..] = [];
+            let g_cap = if bf.sections[si_gguf].bytes < 4194304 { bf.sections[si_gguf].bytes } else { 4194304 };
+            g_hdr.resize(g_cap, 0);
+            let _ = goose_file_pread(fd, bf.sections[si_gguf].offset, g_hdr);
+            var egm = GgufModel {
+                n_layers: 0, n_embd: 0, n_ff: 0, n_head: 0, n_head_kv: 0,
+                vocab_size: 0, head_dim: 0, is_muse_glimmer: false, is_qwen4exp: false,
+                bos_id: 1, eos_id: 2, rms_eps: 1.0e-5, rope_theta: 10000.0,
+                alignment: 32, data_base: 0, n_tensors: 0,
+                tensors: [], tok_off: [], tok_len: [], merge_off: [], merge_len: [],
+                hadamard_signs: [],
+                ple_mults: [0, 0, 0],
+                ple_offsets: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                ple_vocabs: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            };
+            if gguf_parse(g_hdr, egm) {
+                var em: u8[>..] = [];
+                format(em, "  embedded GGUF: ", egm.n_layers, "L, C=", egm.n_embd, ", H=", egm.n_head, "/", egm.n_head_kv, ", H_ff=", egm.n_ff, ", V=", egm.vocab_size, ", tensors=", egm.n_tensors);
+                print(em);
+            }
+        }
+        print("llama.goose [basalt]: model uses an alternate .basalt layout (only Qwen4-35B-A3B NVFP4 execution is active in this build)");
         goose_file_close(fd);
         return 0;
     }

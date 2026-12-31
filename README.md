@@ -325,9 +325,9 @@ masses and inversely proportional to the square of the distance between them.
 
 ## Next optimizations
 
-- **GPU:** Roofline-guided hybrid CPU + DMA dispatch for `B=8` lossless `.basalt` decode, and `Q8_0` KV-cache quantization (`4×` smaller than FP32, building on the current packed `FP16` KV-cache across all GPU engines).
-- **CPU:** Persistent worker thread pool (removing per-layer `par for` barriers), live `B=8` cold-expert offloading via `src/cpu_nvfp4.goose` (`68.6 GB/s`), and AVX-512 VNNI `Q4_0 × Q8_0` integer dot products.
-- **Community & tooling:** `llama-goose bench --community` JSON benchmark submissions, multimodal vision input support, and additional model format loaders.
+- **GPU:** On-device `mmproj` ViT vision encoder for `.basalt` (`vision/mmproj`) and GGUF vision checkpoints, plus `Inkling 2 Mini` and `Gemma 4` `.basalt` execution backends.
+- **CPU:** Multi-token batched CPU prefill (`B=8` / `B=16`) with AVX-512 VNNI `Q4_0 × Q8_0` GEMM.
+- **Community & tooling:** Community benchmark leaderboard PR workflow consuming `llama-goose bench --community` JSON rows.
 
 ## Ecosystem
 
