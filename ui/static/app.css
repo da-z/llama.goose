@@ -2644,11 +2644,10 @@ body.resizing-rail * {
   font-weight: 500;
 }
 .pop-item.loaded {
-  background: color-mix(in srgb, var(--ok) 9%, transparent);
-  box-shadow: inset 2px 0 0 var(--ok);
+  background: var(--layer-2);
 }
 .pop-item.loaded.selected {
-  background: color-mix(in srgb, var(--ok) 13%, var(--layer-2));
+  background: var(--layer-2);
 }
 .tbl .num { text-align: right; font-family: var(--mono); font-variant-numeric: tabular-nums; }
 

@@ -101,7 +101,6 @@
     const icoSpec = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35"><path d="M9.2 1.8L3.8 9h4.1l-1.1 5.2L12.2 7H8.1l1.1-5.2z"/></svg>';
     return `
       <div class="pop-det-hdr">
-        <span class="pop-ico ${m.loaded ? "live" : ""}">✦</span>
         <span class="pop-det-title">${esc(m.name)}</span>
       </div>
       <div class="pop-det-meta">
@@ -2504,10 +2503,8 @@
     const renderModelRow = (m) => {
       const isSel = m.id === state.selectedModel;
       const meta = [m.quant, m.drafter && m.drafter !== "None" ? m.drafter : "", fmtCtx(m.context)].filter(Boolean).join(" · ");
-      const iconCls = m.loaded ? "pop-ico live" : (m.loading ? "pop-ico loading" : "pop-ico");
       return `
         <button type="button" class="pop-item ${isSel ? "selected" : ""} ${m.loaded ? "loaded" : ""}" data-pick-model="${esc(m.id)}" ${m.available ? "" : "disabled"}>
-          <span class="${iconCls}">✦</span>
           <span class="pop-item-inline">
             <span class="pop-item-title">${esc(m.name)}</span>
             <span class="pop-item-sub">${esc(meta)}</span>
