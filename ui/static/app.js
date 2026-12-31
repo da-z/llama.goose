@@ -2499,6 +2499,14 @@
             <button type="button" class="pop-foot-btn ${curThink === lvl ? "active" : ""}" data-think-level="${lvl}">${lvl}</button>`).join("")}
         </div>` : "";
 
+    const isSelLoaded = Boolean(sel && (sel.loaded || (loaded && loaded === sel.id)));
+    const popFootHtml = isSelLoaded
+      ? `<button type="button" class="pop-foot-btn danger" id="pop-unload-btn">Unload</button>`
+      : (loaded
+        ? `<button type="button" class="pop-foot-btn" id="pop-preload-btn" ${sel && !loading ? "" : "disabled"}>Load</button>
+           <button type="button" class="pop-foot-btn danger" id="pop-unload-btn">Unload</button>`
+        : `<button type="button" class="pop-foot-btn" id="pop-preload-btn" ${sel && !loading ? "" : "disabled"}>Load</button>`);
+
     const popHtml = state.popoverOpen ? `
       <div class="popover ${dir}" id="model-popover">
         <div class="pop-search-wrap">
@@ -2509,8 +2517,7 @@
         </div>
         ${thinkRowHtml}
         <div class="pop-foot">
-          <button type="button" class="pop-foot-btn ${sel && sel.loaded ? "active" : ""}" id="pop-preload-btn" ${sel && !sel.loaded && !loading ? "" : "disabled"}>${sel && sel.loaded ? "Loaded" : "Load"}</button>
-          <button type="button" class="pop-foot-btn danger" id="pop-unload-btn" ${loaded ? "" : "disabled"}>Unload VRAM</button>
+          ${popFootHtml}
         </div>
       </div>` : "";
 
@@ -3099,10 +3106,13 @@
             </tr>
           </thead>
           <tbody>
-            ${models.map((m) => `
-              <tr class="${m.loaded ? "loaded-row" : (m.loading ? "loading-row" : "")}">
+            ${models.map((m) => {
+              const isLoaded = Boolean(m.loaded || (tel.loaded_model && tel.loaded_model === m.id));
+              const isLoading = Boolean(m.loading || (tel.loading_model && tel.loading_model === m.id));
+              return `
+              <tr class="${isLoaded ? "loaded-row" : (isLoading ? "loading-row" : "")}">
                 <td>
-                  <div class="tbl-model-name">${m.loaded ? '<span class="live-pip"></span>' : (m.loading ? '<span class="live-pip loading"></span>' : "")}<span>${esc(m.name)}</span></div>
+                  <div class="tbl-model-name">${isLoaded ? '<span class="live-pip"></span>' : (isLoading ? '<span class="live-pip loading"></span>' : "")}<span>${esc(m.name)}</span></div>
                   <div class="mono" style="font-size:11px;color:var(--fg-faint)">${esc(m.id)}</div>
                 </td>
                 <td class="mono">${esc(m.quant)}</td>
@@ -3111,16 +3121,19 @@
                 <td class="num">${fmtCtx(m.output)}</td>
                 <td class="num">${Number(m.size_gb || 0) > 0 ? `${Number(m.size_gb)} GB` : "—"}</td>
                 <td>
-                  ${m.loading ? '<span class="chip warn">Loading</span>'
-                    : (m.loaded ? '<span class="chip ok">Loaded</span>'
+                  ${isLoading ? '<span class="chip warn">Loading</span>'
+                    : (isLoaded ? '<span class="chip ok">Loaded</span>'
                     : (m.available ? '<span class="chip">Idle</span>' : '<span class="chip err">Missing</span>'))}
                 </td>
                 <td class="num">
-                  ${m.loaded
+                  ${isLoaded
                     ? '<button type="button" class="btn sm danger" data-unload-btn>Unload</button>'
-                    : `<button type="button" class="btn sm" data-load-model="${esc(m.id)}" ${m.available && !tel.loading_model ? "" : "disabled"}>Load</button>`}
+                    : (isLoading
+                      ? '<button type="button" class="btn sm" disabled>Loading…</button>'
+                      : `<button type="button" class="btn sm" data-load-model="${esc(m.id)}" ${m.available && !tel.loading_model ? "" : "disabled"}>Load</button>`)}
                 </td>
-              </tr>`).join("")}
+              </tr>`;
+            }).join("")}
           </tbody>
         </table>`;
     } else if (state.consoleTab === "hardware") {
