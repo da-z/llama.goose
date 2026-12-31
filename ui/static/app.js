@@ -167,22 +167,8 @@
   const initialActiveChatId = getInitialActiveChatId(initialChats);
   const initialActiveChat = initialChats.find((c) => c.id === initialActiveChatId) || null;
 
-  const state = {
-    page: initialPage,
-    theme: getInitialTheme(),
-    railWidth: getInitialRailWidth(),
-    drawerWidth: getInitialDrawerWidth(),
-    drawerHeight: getInitialDrawerHeight(),
-    contextDock: getInitialPaneDock("lg-ctx-dock", "right"),
-    browserDock: getInitialPaneDock("lg-browser-dock", "right"),
-    railCollapsed: getInitialRailCollapsed(),
-    browserToolEnabled: getInitialBrowserTool(),
-    browserEvalEnabled: getInitialBrowserEval(),
-    contextOpen: false,
-    browserOpen: false,
-    ctxOpen: false,
-    drawerTab: "context",
-    browserPane: {
+  function makeBrowserTabState() {
+    return {
       input: "",
       loading: false,
       mode: "empty",
@@ -202,7 +188,27 @@
       moreOpen: false,
       typeDraft: "",
       error: "",
-    },
+    };
+  }
+  const initialBrowserTab = makeBrowserTabState();
+  const state = {
+    page: initialPage,
+    theme: getInitialTheme(),
+    railWidth: getInitialRailWidth(),
+    drawerWidth: getInitialDrawerWidth(),
+    drawerHeight: getInitialDrawerHeight(),
+    contextDock: getInitialPaneDock("lg-ctx-dock", "right"),
+    browserDock: getInitialPaneDock("lg-browser-dock", "right"),
+    railCollapsed: getInitialRailCollapsed(),
+    browserToolEnabled: getInitialBrowserTool(),
+    browserEvalEnabled: getInitialBrowserEval(),
+    contextOpen: false,
+    browserOpen: false,
+    ctxOpen: false,
+    drawerTab: "context",
+    browserTabs: [initialBrowserTab],
+    activeBrowserTabIdx: 0,
+    browserPane: initialBrowserTab,
     chats: initialChats,
     activeChatId: initialActiveChatId,
     confirmDeleteChatId: null,
@@ -2842,13 +2848,21 @@
         <span>Context</span>
         <button type="button" class="ctx-tab-x" data-close-pane="context" title="Close Context">${ICONS.closeSm}</button>
       </div>`;
-    const mkBrowserTab = (active) => `
-      <div class="ctx-tab ${active ? "active" : ""}" data-drawer-tab="browser" data-drag-pane="browser" role="button" tabindex="0" title="Drag tab to reposition Browser">
-        ${ICONS.globe}
-        <span class="ctx-tab-lbl">${esc(tabTitle)}</span>
-        <button type="button" class="ctx-tab-x" data-close-pane="browser" title="Close Browser">${ICONS.closeSm}</button>
-      </div>
-      <button type="button" class="bp-icon-btn sm" id="bp-new-tab-btn" title="New browser tab">${ICONS.plus}</button>`;
+    const mkBrowserTab = (active) => {
+      const tabs = state.browserTabs || [state.browserPane];
+      const curIdx = Math.max(0, Math.min(state.activeBrowserTabIdx || 0, tabs.length - 1));
+      const tabsHtml = tabs.map((tb, ti) => {
+        const lbl = tb.mode === "page" && (tb.title || tb.url) ? String(tb.title || formatShortUrl(tb.url)).slice(0, 22) : "New tab";
+        const isAct = active && ti === curIdx;
+        return `
+          <div class="ctx-tab ${isAct ? "active" : ""}" data-drawer-tab="browser" data-browser-tab-idx="${ti}" data-drag-pane="browser" role="button" tabindex="0" title="Drag tab to reposition Browser">
+            ${ICONS.globe}
+            <span class="ctx-tab-lbl">${esc(lbl)}</span>
+            <button type="button" class="ctx-tab-x" data-close-btab="${ti}" title="Close tab">${ICONS.closeSm}</button>
+          </div>`;
+      }).join("");
+      return `${tabsHtml}<button type="button" class="bp-icon-btn sm" id="bp-new-tab-btn" title="New browser tab">${ICONS.plus}</button>`;
+    };
 
     const cSlot = state.contextOpen ? state.contextDock : null;
     const bSlot = state.browserOpen ? (state.browserDock === "right-split" ? "right" : state.browserDock) : null;
@@ -3017,6 +3031,7 @@
 
         const footParts = [];
         if (m.model) footParts.push(`<span>${esc(m.model)}</span>`);
+        if (t && t.backend) footParts.push(`<span>${esc(t.backend)}</span>`);
         if (wallStr) footParts.push(`<span>${esc(wallStr)}</span>`);
         if (t && Number(t.predicted_per_second) > 0) footParts.push(`<span class="hi">${fmtNum(t.predicted_per_second, 1)} tok/s</span>`);
         if (t && Number(t.prompt_ms) > 0) footParts.push(`<span title="Time to first token (prompt prefill)">TTFT ${fmtWallMs(Number(t.prompt_ms))}</span>`);
@@ -4094,7 +4109,48 @@
     const bpReload = document.getElementById("bp-reload-btn");
     if (bpReload) bpReload.addEventListener("click", () => browserApiCall("nav", { dir: "reload" }, undefined, true));
     const bpNewTab = document.getElementById("bp-new-tab-btn");
-    if (bpNewTab) bpNewTab.addEventListener("click", () => resetBrowserNewTab(true));
+    if (bpNewTab) {
+      bpNewTab.addEventListener("click", () => {
+        const nt = makeBrowserTabState();
+        state.browserTabs.push(nt);
+        state.activeBrowserTabIdx = state.browserTabs.length - 1;
+        state.browserPane = nt;
+        state.drawerTab = "browser";
+        renderApp();
+        const inp = document.getElementById("bp-url-input");
+        if (inp) inp.focus();
+      });
+    }
+    document.querySelectorAll("[data-browser-tab-idx]").forEach((el) => {
+      el.addEventListener("click", (e) => {
+        if (e.target && e.target.closest("[data-close-btab]")) return;
+        const ti = Number(el.getAttribute("data-browser-tab-idx"));
+        if (!Number.isNaN(ti) && state.browserTabs[ti]) {
+          state.activeBrowserTabIdx = ti;
+          state.browserPane = state.browserTabs[ti];
+          state.drawerTab = "browser";
+          renderApp();
+        }
+      });
+    });
+    document.querySelectorAll("[data-close-btab]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const ti = Number(btn.getAttribute("data-close-btab"));
+        if (state.browserTabs.length <= 1) {
+          state.browserOpen = false;
+          if (state.contextOpen) state.drawerTab = "context";
+          renderApp();
+          return;
+        }
+        state.browserTabs.splice(ti, 1);
+        if (state.activeBrowserTabIdx >= state.browserTabs.length) {
+          state.activeBrowserTabIdx = state.browserTabs.length - 1;
+        }
+        state.browserPane = state.browserTabs[state.activeBrowserTabIdx];
+        renderApp();
+      });
+    });
     const bpTabReset = document.getElementById("bp-tab-reset-btn");
     if (bpTabReset) {
       bpTabReset.addEventListener("click", (e) => {

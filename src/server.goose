@@ -4,7 +4,9 @@
 // AnTT-verified HTTP/1.1 + Radix Trie + stackless coroutine engine (exact OpenAI `usage` + `timings`).
 
 import std;
+import file_io;
 import honk from "da-z/honk@v0.4.1";
+import vk_compute from "da-z/goose-gpu@v0.1.0";
 
 fn srv_buf_eq(a: const u8[:], off: i64, len: i64, pat: const u8[:]) -> bool {
     if len != pat.len || off + len > a.len { return false; }
@@ -139,7 +141,8 @@ fn srv_append_timings(
     srv_append_f2(out, decode_ms);
     format(out, ",\"predicted_per_second\":");
     srv_append_f2(out, d_tps);
-    format(out, "}");
+    let bk: const u8[:] = if vk_is_cuda() != 0 { "CUDA" } else if vk_is_hip() != 0 { "ROCm" } else if goose_is_apple() != 0 { "Metal" } else { "Vulkan" };
+    format(out, ",\"backend\":\"", bk, "\"}");
 }
 
 fn srv_sse_role(ctx: const HonkContext&, model_id: const u8[:]) -> bool {

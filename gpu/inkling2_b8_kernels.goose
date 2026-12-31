@@ -557,7 +557,8 @@ fn ink2_attn_prep_b8(
     }
 }
 
-// 8. Batched Causal Attention Decode (B=8): Dispatch (24, 8, 1); wg_x = 64 (gx = h, gy = b)
+// 8. Batched Causal FlashAttention Decode (B=8, 4-warp Split-T, 1 barrier total!):
+//    Dispatch: (24, 8, 1); wg_x = 128 (gx = h, gy = b; 4 warps split t = lo+wy..pos stride 4!)
 fn ink2_attn_decode_b8(
     Q_in: const f32[:],      // [8 * 3072]
     R_in: const f32[:],      // [8 * 384]
@@ -570,10 +571,10 @@ fn ink2_attn_decode_b8(
     cfg: const u32[:],       // [layer, is_full, kv_cap, kv_base_u32]
     Out: f32[:]              // [8 * 3072]
 ) {
-    gpu_workgroup(64, 1, 1);
-    let d2: u32 = gpu_lx();
-    let wy: u32 = d2 >> 5;
-    let lane: u32 = d2 & 31;
+    gpu_workgroup(128, 1, 1);
+    let lx: u32 = gpu_lx();
+    let wy: u32 = lx >> 5;
+    let lane: u32 = lx & 31;
     let h: u32 = gpu_wg_x();
     let b: u32 = gpu_wg_y();
     let g: u32 = h / 3;
@@ -584,51 +585,92 @@ fn ink2_attn_decode_b8(
     let pos: u32 = PosBuf[0] + b;
 
     let lo: u32 = if is_full == 0 && pos >= 1024 { pos - 1023 } else { 0 };
-    let q_lo: f32 = Q_in[b * 3072 + h * 128 + d2 * 2];
-    let q_hi: f32 = Q_in[b * 3072 + h * 128 + d2 * 2 + 1];
-    let r_val: f32 = if d2 < 16 { R_in[b * 384 + h * 16 + d2] } else { 0.0 };
+    let q_base: u32 = b * 3072 + h * 128;
+    let q0: f32 = Q_in[q_base + lane * 2];
+    let q1: f32 = Q_in[q_base + lane * 2 + 1];
+    let q2: f32 = Q_in[q_base + 64 + lane * 2];
+    let q3: f32 = Q_in[q_base + 64 + lane * 2 + 1];
+    let r_val: f32 = if lane < 16 { R_in[b * 384 + h * 16 + lane] } else { 0.0 };
     let rel_lbase: u32 = l * 16384;
 
-    var sWarp: f32[2] = [0.0; 2];
-    var sRel: f32[1] = [0.0; 1];
+    var sM: f32[4] = [-1.0e30; 4];
+    var sL: f32[4] = [0.0; 4];
+    var sO: f32[512] = [0.0; 512]; // 4 warps x 128 f32 = 2 KB
 
-    var run_m: f32 = Sink_in[b * 24 + h];
-    var run_l: f32 = 1.0;
-    var out_lo: f32 = 0.0;
-    var out_hi: f32 = 0.0;
+    var run_m: f32 = -1.0e30;
+    var run_l: f32 = 0.0;
+    var o0: f32 = 0.0;
+    var o1: f32 = 0.0;
+    var o2: f32 = 0.0;
+    var o3: f32 = 0.0;
 
-    var t: u32 = lo;
+    var t: u32 = lo + wy;
     while t <= pos {
         let cell: u32 = t % kv_cap;
-        let kpk: u32 = K_cache[kv_base + (cell * 8 + g) * 64 + d2];
-        let vpk: u32 = V_cache[kv_base + (cell * 8 + g) * 64 + d2];
-        let dot: f32 = q_lo * gpu_unpack_f16_lo(kpk) + q_hi * gpu_unpack_f16_hi(kpk);
-        let wd: f32 = gpu_subgroup_add(dot);
-        if lane == 0 { sWarp[wy] = wd; }
+        let kvb: u32 = kv_base + (cell * 8 + g) * 64;
+        let k0: u32 = K_cache[kvb + lane];
+        let k1: u32 = K_cache[kvb + 32 + lane];
+        let v0: u32 = V_cache[kvb + lane];
+        let v1: u32 = V_cache[kvb + 32 + lane];
+        let dot: f32 = q0 * gpu_unpack_f16_lo(k0) + q1 * gpu_unpack_f16_hi(k0)
+                     + q2 * gpu_unpack_f16_lo(k1) + q3 * gpu_unpack_f16_hi(k1);
+        let qk: f32 = gpu_subgroup_add(dot);
 
         let dist: u32 = pos - t;
-        let rb_term: f32 = if d2 < 16 && dist < 1024 { r_val * Rel_tbl[rel_lbase + d2 * 1024 + dist] } else { 0.0 };
-        let wrel: f32 = gpu_subgroup_add(rb_term);
-        if d2 == 0 { sRel[0] = wrel; }
-        gpu_barrier();
+        let rb_term: f32 = if lane < 16 && dist < 1024 { r_val * Rel_tbl[rel_lbase + lane * 1024 + dist] } else { 0.0 };
+        let rb: f32 = gpu_subgroup_add(rb_term);
 
-        let sc: f32 = (sWarp[0] + sWarp[1]) * 0.08838835 + sRel[0];
+        let sc: f32 = qk * 0.08838835 + rb;
         let new_m: f32 = if sc > run_m { sc } else { run_m };
-        let alpha: f32 = exp(run_m - new_m);
+        let alpha: f32 = if run_l > 0.0 { exp(run_m - new_m) } else { 0.0 };
         let p: f32 = exp(llama_softmax_shift(sc, new_m));
-        out_lo = out_lo * alpha + p * gpu_unpack_f16_lo(vpk);
-        out_hi = out_hi * alpha + p * gpu_unpack_f16_hi(vpk);
+        o0 = o0 * alpha + p * gpu_unpack_f16_lo(v0);
+        o1 = o1 * alpha + p * gpu_unpack_f16_hi(v0);
+        o2 = o2 * alpha + p * gpu_unpack_f16_lo(v1);
+        o3 = o3 * alpha + p * gpu_unpack_f16_hi(v1);
         run_l = run_l * alpha + p;
         run_m = new_m;
-        gpu_barrier();
-        t = t + 1;
+        t = t + 4;
     }
 
-    let inv_l: f32 = 1.0 / run_l;
-    let g_lo: f32 = 1.0 / (1.0 + exp(-Y_proj[b * 8664 + 3072 + h * 128 + d2 * 2]));
-    let g_hi: f32 = 1.0 / (1.0 + exp(-Y_proj[b * 8664 + 3072 + h * 128 + d2 * 2 + 1]));
-    Out[b * 3072 + h * 128 + d2 * 2]     = (out_lo * inv_l) * g_lo;
-    Out[b * 3072 + h * 128 + d2 * 2 + 1] = (out_hi * inv_l) * g_hi;
+    if lane == 0 { sM[wy] = run_m; sL[wy] = run_l; }
+    let ob: u32 = wy * 128;
+    sO[ob + lane * 2] = o0;
+    sO[ob + lane * 2 + 1] = o1;
+    sO[ob + 64 + lane * 2] = o2;
+    sO[ob + 64 + lane * 2 + 1] = o3;
+    gpu_barrier();
+
+    if wy == 0 {
+        let sink_m: f32 = Sink_in[b * 24 + h];
+        var m_tot: f32 = sink_m;
+        if sL[0] > 0.0 && sM[0] > m_tot { m_tot = sM[0]; }
+        if sL[1] > 0.0 && sM[1] > m_tot { m_tot = sM[1]; }
+        if sL[2] > 0.0 && sM[2] > m_tot { m_tot = sM[2]; }
+        if sL[3] > 0.0 && sM[3] > m_tot { m_tot = sM[3]; }
+
+        let w0: f32 = if sL[0] > 0.0 { exp(sM[0] - m_tot) } else { 0.0 };
+        let w1: f32 = if sL[1] > 0.0 { exp(sM[1] - m_tot) } else { 0.0 };
+        let w2: f32 = if sL[2] > 0.0 { exp(sM[2] - m_tot) } else { 0.0 };
+        let w3: f32 = if sL[3] > 0.0 { exp(sM[3] - m_tot) } else { 0.0 };
+        let l_tot: f32 = exp(sink_m - m_tot) + sL[0] * w0 + sL[1] * w1 + sL[2] * w2 + sL[3] * w3;
+        let inv_l: f32 = 1.0 / l_tot;
+
+        let c0: u32 = lane * 2;
+        let c1: u32 = lane * 2 + 1;
+        let c2: u32 = 64 + lane * 2;
+        let c3: u32 = 64 + lane * 2 + 1;
+        let r0: f32 = (sO[c0] * w0 + sO[128 + c0] * w1 + sO[256 + c0] * w2 + sO[384 + c0] * w3) * inv_l;
+        let r1: f32 = (sO[c1] * w0 + sO[128 + c1] * w1 + sO[256 + c1] * w2 + sO[384 + c1] * w3) * inv_l;
+        let r2: f32 = (sO[c2] * w0 + sO[128 + c2] * w1 + sO[256 + c2] * w2 + sO[384 + c2] * w3) * inv_l;
+        let r3: f32 = (sO[c3] * w0 + sO[128 + c3] * w1 + sO[256 + c3] * w2 + sO[384 + c3] * w3) * inv_l;
+
+        let gb: u32 = b * 8664 + 3072 + h * 128;
+        Out[q_base + c0] = r0 / (1.0 + exp(-Y_proj[gb + c0]));
+        Out[q_base + c1] = r1 / (1.0 + exp(-Y_proj[gb + c1]));
+        Out[q_base + c2] = r2 / (1.0 + exp(-Y_proj[gb + c2]));
+        Out[q_base + c3] = r3 / (1.0 + exp(-Y_proj[gb + c3]));
+    }
 }
 
 // 9. Batched Post-Sublayer 4-tap ShortConv + Residual + 16-slot Ring Store!

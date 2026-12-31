@@ -820,7 +820,7 @@ fn run_inkling2_gpu(
     //    go into VRAM first, then remaining VRAM slots are spread evenly across prelude 0..5 & coda 18..23!
     let blob_bytes: i64 = 4478992;
     let total_exp: i64 = L * 128; // 3072
-    let pc_base: i64 = if max_seq <= 8192 { 120 } else if max_seq <= 16384 { 84 } else { 48 };
+    let pc_base: i64 = if max_seq <= 8192 { 120 } else if max_seq <= 16384 { 108 } else if max_seq <= 32768 { 96 } else { 48 };
     let pc_hot_per_layer: i64 = if use_df2 { pc_base - 8 } else { pc_base }; // exact per-layer count -> n_hot divisible by 12 & 4 (zero bank overflow!)
     let n_hot: i64 = 12 * 128 + 12 * pc_hot_per_layer; // e.g. 2592 VRAM experts (11.1 GiB) + 2.3 GiB dense/KV/DF2 = 13.4 GiB (zero spill on 16 GB!)
     let vram_per_bank: i64 = n_hot / 4;
