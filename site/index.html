@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark light">
-<meta name="description" content="llama.goose — Fast, portable local LLM runner. Run GGUF, .basalt, and safetensors models on NVIDIA, AMD, Intel, and Apple Silicon GPUs or CPU in a single 4 MB binary.">
+<meta name="description" content="llama.goose — Fast, portable local LLM runner. Run GGUF, .basalt, and safetensors models with CUDA PTX, ROCm/HIP, Vulkan 1.4, or Metal in a single 8 MB binary for Linux and Windows.">
 <title>llama.goose — Fast local AI on any GPU or CPU</title>
 <script>
 (function(){try{var t=localStorage.getItem('lg-site-theme');if(t!=='light'&&t!=='dark'){t=window.matchMedia&&window.matchMedia('(prefers-color-scheme: light)').matches?'light':'dark';}document.documentElement.dataset.theme=t;}catch(e){}})();
@@ -42,11 +42,11 @@
     <div class="wrap hero-inner">
       <img src="./assets/logo.png" alt="llama.goose mascot" class="hero-logo">
       <div class="eyebrow">
-        <span>4 MB Single Binary</span>
+        <span>8 MB Single Binary</span>
         <span class="sep">·</span>
-        <span>NVIDIA, AMD, Intel &amp; Apple Silicon</span>
+        <span>CUDA, ROCm/HIP, Vulkan &amp; Metal</span>
         <span class="sep">·</span>
-        <span>Bundled Web UI &amp; OpenAI API</span>
+        <span>Linux, Windows &amp; macOS</span>
       </div>
       <h1 class="hero-title">Run local AI.<br>Fast on any card.</h1>
       <p class="hero-sub">
@@ -91,9 +91,9 @@
       </div>
       <div class="stat-grid">
         <div class="stat-card">
-          <div class="stat-val mono">4 MB</div>
+          <div class="stat-val mono">8 MB</div>
           <div class="stat-label">Single self-contained binary</div>
-          <p class="stat-desc">Includes GPU and CPU inference, the built-in Web UI, and the OpenAI API server with no external runtime packages to install.</p>
+          <p class="stat-desc">Bundles CUDA PTX (Blackwell FP4), ROCm/HIP, Vulkan 1.4, CPU SIMD, Web UI, and the OpenAI API server with zero SDK dependencies.</p>
         </div>
         <div class="stat-card">
           <div class="stat-val mono">0 B</div>

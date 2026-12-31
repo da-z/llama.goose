@@ -22,6 +22,7 @@
   // 1. Quickstart Command Tabs
   const CMDS = {
     install: [
+      "# Linux x86_64 (also available for Windows x86_64 on GitHub Releases)",
       "curl -fsSLO https://github.com/da-z/llama.goose/releases/latest/download/llama-goose-v0.2.0-linux-x86_64.tar.gz",
       "tar -xzf llama-goose-v0.2.0-linux-x86_64.tar.gz",
       "install -Dm755 llama-goose ~/.local/bin/llama-goose",
@@ -30,15 +31,15 @@
       "# Install Hugging Face CLI (hf)",
       "curl -LsSf https://hf.co/cli/install.sh | bash -s",
       "",
-      "# Lightweight GGUF (works on any GPU or CPU)",
-      "hf download bartowski/Llama-3.2-1B-Instruct-GGUF Llama-3.2-1B-Instruct-Q4_K_M.gguf --local-dir ./models",
-      "",
       "# Official NVFP4 .basalt checkpoints",
       "hf download jesdga/Qwen4-35B-A3B-Basalt Qwen4-35B-A3B-NVFP4.basalt --local-dir ./models",
       "hf download jesdga/Inkling-2-Mini-Basalt --local-dir ./models/inkling-2-mini",
+      "",
+      "# 1.60 bpw ternary 30B GGUF (8 GB VRAM)",
+      "hf download LoyalAI/Loyal-Puli-1.5-30B-GGUF Loyal-Puli-1.5-30B-TQ1_G.gguf --local-dir ./models",
     ].join("\n"),
-    run: "llama-goose --model ./models/Llama-3.2-1B-Instruct-Q4_K_M.gguf --gpu --prompt \"Explain how gravity works in two sentences.\"",
-    serve: "llama-goose --serve --port 8091 --model ./models/Qwen4-35B-A3B-NVFP4.basalt --mtp --route-prior 0.8 --max-seq 32768",
+    run: "llama-goose --model ./models/Loyal-Puli-1.5-30B-TQ1_G.gguf --gpu --prompt \"Explain how gravity works in two sentences.\"",
+    serve: "llama-goose --serve --port 8091 --model ./models/Qwen4-35B-A3B-NVFP4.basalt --dflash --route-prior 0.8 --max-seq 32768",
     ui: "llama-goose --ui --port 8093 --state ~/.local/share/llama-goose/state.json",
   };
 
