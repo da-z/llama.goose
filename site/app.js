@@ -22,8 +22,8 @@
   // 1. Quickstart Command Tabs
   const CMDS = {
     install: [
-      "curl -fsSLO https://github.com/da-z/llama.goose/releases/latest/download/llama-goose-v0.1.0-linux-x86_64.tar.gz",
-      "tar -xzf llama-goose-v0.1.0-linux-x86_64.tar.gz",
+      "curl -fsSLO https://github.com/da-z/llama.goose/releases/latest/download/llama-goose-v0.2.0-linux-x86_64.tar.gz",
+      "tar -xzf llama-goose-v0.2.0-linux-x86_64.tar.gz",
       "install -Dm755 llama-goose ~/.local/bin/llama-goose",
     ].join("\n"),
     models: [
@@ -168,13 +168,26 @@
       subtitle: "Tokens per second (higher is better). Same GPU and host RAM; highlighted values mark the fastest result in each column.",
       cols: ["Engine", "Backend / Mode", "Prefill (tok/s)", "Decode (tok/s)"],
       rows: [
-        { ours: false, cells: ["basalt", "CUDA + DFlash-2 (basalt-bench, 32K pp / community-1 avg)", 22098, 513.8] },
-        { ours: false, cells: ["basalt", "CUDA + MTP (basalt-bench, 32K pp / conv)", 20331, 349.0] },
+        { ours: false, cells: ["basalt", "CUDA + DFlash-2 (local basalt-bench, 32K pp / community-1 avg)", 22098, 513.8] },
+        { ours: false, cells: ["basalt", "CUDA + MTP (local basalt-bench, 32K pp / conv)", 20331, 349.0] },
         { ours: true,  cells: ["llama.goose", "Vulkan + DFlash-2 (497-tok pp / quicksort, route-prior 0.8)", 6070, 295.6] },
         { ours: true,  cells: ["llama.goose", "Vulkan + MTP (32K ctx, Q8_0 KV)", 229, 273.7] },
         { ours: true,  cells: ["llama.goose", "Vulkan + DFlash-2 (497-tok pp / quicksort, exact Top-8)", 4745, 198.1] },
+        { ours: true,  cells: ["llama.goose", "CUDA PTX + DFlash-2 (8K ctx, quicksort, route-prior 0.8)", 156, 115.2] },
       ],
-      foot: "Measured on one RTX 5080 (16 GB) + Ryzen 7 9800X3D with PCIe 5.0 expert streaming. Basalt CUDA DFlash-2 basalt-bench: 12,362 (16K) / 22,098 (32K) prefill; 389 conv, 308 prose, 796 struct (513.8 community-1 avg). Basalt CUDA MTP: 349 conv, 316 prose, 732 struct. llama.goose runs portable Vulkan 1.4 without CUDA.",
+      foot: "Measured on one local RTX 5080 (16 GB) + Ryzen 7 9800X3D with PCIe 5.0 expert streaming. Basalt CUDA DFlash-2 local basalt-bench: 12,362 (16K) / 22,098 (32K) prefill; 389 conv, 308 prose, 796 struct (513.8 community-1 avg). On Qwen4 35B-A3B, Vulkan is currently faster than CUDA on 16 GB cards because Vulkan caches host-mapped PCIe cold experts in GPU L2.",
+    },
+    {
+      id: "inkling2",
+      label: "Inkling 2 Mini",
+      title: "Inkling 2 Mini (.basalt NVFP4, 24L/48V looping + DFlash-2) on RTX 5080 (16 GB)",
+      subtitle: "Tokens per second (higher is better). 32K context, 2,592/3,072 experts in VRAM, identical quicksort prompt.",
+      cols: ["Engine", "Backend / Mode", "Decode (tok/s)"],
+      rows: [
+        { ours: true, cells: ["llama.goose", "CUDA PTX + Graphs + Blackwell FP4 (32K ctx, DFlash-2)", 159.7] },
+        { ours: true, cells: ["llama.goose", "Vulkan 1.4 (32K ctx, DFlash-2)", 108.6] },
+      ],
+      foot: "Single portable binary compiled from one .goose shader source. Native CUDA PTX + Parallel CUDA Graph DAG + sm_120a FP4 delivers 1.47x speedup over Vulkan 1.4 on Inkling 2 Mini.",
     },
     {
       id: "pups",
