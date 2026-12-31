@@ -2930,8 +2930,6 @@
       <header class="hdr">
         <div class="hdr-left">
           <button type="button" class="btn ghost icon" id="toggle-rail-btn" title="${state.railCollapsed ? "Show sidebar" : "Hide sidebar"}">${ICONS.sidebar}</button>
-          <span class="hdr-crumb">llama.goose</span>
-          <span class="hdr-sep">/</span>
           <span class="hdr-title">${esc(comp)}</span>
           ${sub ? `<span class="hdr-sub">${esc(sub)}</span>` : ""}
         </div>
@@ -3241,7 +3239,7 @@
               return `
               <tr class="${isLoaded ? "loaded-row" : (isLoading ? "loading-row" : "")}">
                 <td>
-                  <div class="tbl-model-name">${isLoaded ? '<span class="live-pip"></span>' : (isLoading ? '<span class="live-pip loading"></span>' : "")}<span>${esc(m.name)}</span></div>
+                  <div class="tbl-model-name"><span>${esc(m.name)}</span></div>
                   <div class="mono" style="font-size:11px;color:var(--fg-faint)">${esc(m.id)}</div>
                 </td>
                 <td class="mono">${esc(m.quant)}</td>
