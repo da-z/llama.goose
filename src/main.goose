@@ -31,6 +31,7 @@ import llama_shaders from "../gpu";
 import puli_shaders from "../gpu/puli";
 import inkling2_shaders from "../gpu/inkling2";
 import inkling2_b8_shaders from "../gpu/inkling2_b8";
+import inkling2_fp4_ptx from "../gpu/inkling2_fp4_ptx";
 import ink2_df2_shaders from "../gpu/ink2_df2";
 import pups_shaders from "../gpu/pups";
 import pups_b8_shaders from "../gpu/pups_b8";
@@ -38,6 +39,9 @@ import qwen_df2_shaders from "../gpu/qwen_df2";
 import qwen_mtp_shaders from "../gpu/qwen_mtp";
 import basalt_shaders from "../gpu/basalt";
 import tensor from "da-z/goose-tensor@v0.1.0";
+import inkling2_ptx from "../gpu/inkling2_ptx";
+import inkling2_b8_ptx from "../gpu/inkling2_b8_ptx";
+import ink2_df2_ptx from "../gpu/ink2_df2_ptx";
 import dflash2_shaders from "../gpu/dflash2";
 
 root struct CpuWeights {
