@@ -10,6 +10,7 @@ import std;
 import os;
 import math;
 import file_io;
+import cpu_vnni;
 import gguf;
 import safetensors;
 import basalt_fmt;
@@ -258,23 +259,26 @@ fn run_cpu_backend(
     let kv_dim = KV_H * d_h;
     let gqa_ratio = H / KV_H;
     let inv_sqrt_d: f32 = 1.0 / sqrt(d_h as f32);
-    let n_threads: i64 = 16;
+    let use_vnni: bool = cpu_vnni_available();
+    let n_threads: i64 = if use_vnni { 8 } else { 16 };
 
-    // Repack weights into 16-row AVX-512 layout for zero-reduction SIMD GEMV!
+    // Repack weights into 16-row AVX-512 layout only when falling back to FP32 SIMD GEMV
     var emb_q: u32[>..] = []; var emb_s: f32[>..] = [];
-    if w.has_out_w {
-        repack_16row(w.out_q4, w.out_sc, w.V, C, emb_q, emb_s);
-    } else {
-        repack_16row(w.embed_q4, w.embed_sc, w.V, C, emb_q, emb_s);
-    }
     var qkv_q: u32[>..] = []; var qkv_s: f32[>..] = [];
-    repack_16row(w.qkv_q4, w.qkv_sc, w.n_layers * w.qkv_n, C, qkv_q, qkv_s);
     var o_q: u32[>..] = []; var o_s: f32[>..] = [];
-    repack_16row(w.o_q4, w.o_sc, w.n_layers * C, C, o_q, o_s);
     var gu_q: u32[>..] = []; var gu_s: f32[>..] = [];
-    repack_16row(w.gu_q4, w.gu_sc, w.n_layers * w.gu_n, C, gu_q, gu_s);
     var dn_q: u32[>..] = []; var dn_s: f32[>..] = [];
-    repack_16row(w.dn_q4, w.dn_sc, w.n_layers * C, H_ff, dn_q, dn_s);
+    if !use_vnni {
+        if w.has_out_w {
+            repack_16row(w.out_q4, w.out_sc, w.V, C, emb_q, emb_s);
+        } else {
+            repack_16row(w.embed_q4, w.embed_sc, w.V, C, emb_q, emb_s);
+        }
+        repack_16row(w.qkv_q4, w.qkv_sc, w.n_layers * w.qkv_n, C, qkv_q, qkv_s);
+        repack_16row(w.o_q4, w.o_sc, w.n_layers * C, C, o_q, o_s);
+        repack_16row(w.gu_q4, w.gu_sc, w.n_layers * w.gu_n, C, gu_q, gu_s);
+        repack_16row(w.dn_q4, w.dn_sc, w.n_layers * C, H_ff, dn_q, dn_s);
+    }
 
     var x: f32[>..] = []; x.resize(C, 0.0);
     var xn: f32[>..] = []; xn.resize(C, 0.0);
@@ -322,7 +326,11 @@ fn run_cpu_backend(
         for l in 0..w.n_layers {
             let t0_l = clock_ns();
             cpu_rmsnorm(x, w.norm_att, l * C, C, w.eps, xn);
-            cpu_gemv_q4_avx512(xn, qkv_q, qkv_s, l * w.qkv_n * q_words, l * w.qkv_n * n_grps, C, w.qkv_n, false, qkv, n_threads);
+            if use_vnni {
+                let _ = cpu_vnni_gemv_q4(xn, w.qkv_q4, w.qkv_sc, l * w.qkv_n * q_words, l * w.qkv_n * n_grps, C, w.qkv_n, false, qkv, n_threads);
+            } else {
+                cpu_gemv_q4_avx512(xn, qkv_q, qkv_s, l * w.qkv_n * q_words, l * w.qkv_n * n_grps, C, w.qkv_n, false, qkv, n_threads);
+            }
             let t1_l = clock_ns(); ns_qkv = ns_qkv + (t1_l - t0_l);
 
             // GGUF Interleaved RoPE + KV Cache write
@@ -354,6 +362,9 @@ fn run_cpu_backend(
             }
 
             // AVX-512 SIMD + Multi-Threaded GQA Attention (contiguous K/V loads, zero strided misses!)
+            if use_vnni {
+                cpu_vnni_gqa_attn_c(qrot, k_cache, v_cache, att, H, gqa_ratio, d_h, cur_len, kv_dim, l * max_seq * kv_dim, inv_sqrt_d, n_threads);
+            } else {
             par for h in 0..H {
                 let kvh = h / gqa_ratio;
                 let kv_lbase = l * max_seq * kv_dim + kvh * d_h;
@@ -423,25 +434,41 @@ fn run_cpu_backend(
                     }
                 }
             }
+            }
 
             let t2_l = clock_ns(); ns_att = ns_att + (t2_l - t1_l);
-            cpu_gemv_q4_avx512(att, o_q, o_s, l * C * q_words, l * C * n_grps, C, C, true, x, n_threads);
+            if use_vnni {
+                let _ = cpu_vnni_gemv_q4(att, w.o_q4, w.o_sc, l * C * q_words, l * C * n_grps, C, C, true, x, n_threads);
+            } else {
+                cpu_gemv_q4_avx512(att, o_q, o_s, l * C * q_words, l * C * n_grps, C, C, true, x, n_threads);
+            }
             let t3_l = clock_ns(); ns_o = ns_o + (t3_l - t2_l);
             cpu_rmsnorm(x, w.norm_ffn, l * C, C, w.eps, xn);
-            cpu_gemv_q4_avx512(xn, gu_q, gu_s, l * w.gu_n * q_words, l * w.gu_n * n_grps, C, w.gu_n, false, gu, n_threads);
+            if use_vnni {
+                let _ = cpu_vnni_gemv_q4(xn, w.gu_q4, w.gu_sc, l * w.gu_n * q_words, l * w.gu_n * n_grps, C, w.gu_n, false, gu, n_threads);
+            } else {
+                cpu_gemv_q4_avx512(xn, gu_q, gu_s, l * w.gu_n * q_words, l * w.gu_n * n_grps, C, w.gu_n, false, gu, n_threads);
+            }
             let t4_l = clock_ns(); ns_gu = ns_gu + (t4_l - t3_l);
-            // Parallel AVX-512 SwiGLU across H_ff (zero single-threaded exp() bottleneck!)
-            let sw_nw: i64 = 8;
-            let sw_per = H_ff / sw_nw;
-            par for wt in 0..sw_nw {
-                let hc = h_act.chunk(wt, sw_nw);
-                let i0 = wt * sw_per;
-                for ii in 0..sw_per {
-                    let g = gu[i0 + ii];
-                    hc[ii] = (g / (1.0 + exp(-g))) * gu[H_ff + i0 + ii];
+            if use_vnni {
+                cpu_vnni_swiglu_c(gu, h_act, H_ff, n_threads);
+            } else {
+                let sw_nw: i64 = 8;
+                let sw_per = H_ff / sw_nw;
+                par for wt in 0..sw_nw {
+                    let hc = h_act.chunk(wt, sw_nw);
+                    let i0 = wt * sw_per;
+                    for ii in 0..sw_per {
+                        let g = gu[i0 + ii];
+                        hc[ii] = (g / (1.0 + exp(-g))) * gu[H_ff + i0 + ii];
+                    }
                 }
             }
-            cpu_gemv_q4_avx512(h_act, dn_q, dn_s, l * C * (H_ff / 8), l * C * (H_ff / 32), H_ff, C, true, x, n_threads);
+            if use_vnni {
+                let _ = cpu_vnni_gemv_q4(h_act, w.dn_q4, w.dn_sc, l * C * (H_ff / 8), l * C * (H_ff / 32), H_ff, C, true, x, n_threads);
+            } else {
+                cpu_gemv_q4_avx512(h_act, dn_q, dn_s, l * C * (H_ff / 8), l * C * (H_ff / 32), H_ff, C, true, x, n_threads);
+            }
             let t5_l = clock_ns(); ns_dn = ns_dn + (t5_l - t4_l);
         }
 
@@ -449,7 +476,15 @@ fn run_cpu_backend(
         if pos >= prompt.len - 1 {
             let t_lm0 = clock_ns();
             cpu_rmsnorm(x, w.norm_fin, 0, C, w.eps, xn);
-            cpu_gemv_q4_avx512(xn, emb_q, emb_s, 0, 0, C, w.V, false, logits, n_threads);
+            if use_vnni {
+                if w.has_out_w {
+                    let _ = cpu_vnni_gemv_q4(xn, w.out_q4, w.out_sc, 0, 0, C, w.V, false, logits, n_threads);
+                } else {
+                    let _ = cpu_vnni_gemv_q4(xn, w.embed_q4, w.embed_sc, 0, 0, C, w.V, false, logits, n_threads);
+                }
+            } else {
+                cpu_gemv_q4_avx512(xn, emb_q, emb_s, 0, 0, C, w.V, false, logits, n_threads);
+            }
             var best_v: f32 = -1.0e9;
             var best_i: u32 = 0;
             for v in 0..w.V {
@@ -471,7 +506,11 @@ fn run_cpu_backend(
     }
 
     print("");
-    print("llama.goose (CPU 16T SIMD, AnTT-verified Q4_0):");
+    if use_vnni {
+        print("llama.goose (CPU 8T AVX-512 VNNI + Persistent Pool, AnTT-verified Q4_0):");
+    } else {
+        print("llama.goose (CPU 16T SIMD, AnTT-verified Q4_0):");
+    }
     print(out_text);
     print("");
     var dmsg: u8[>..] = [];
