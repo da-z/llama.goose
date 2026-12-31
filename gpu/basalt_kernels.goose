@@ -3095,6 +3095,13 @@ fn basalt_sh_gate_up_q8_b8(
 //     Halves KV cache VRAM & memory bandwidth across B=1, B=8, and B=512!
 // =========================================================================
 // Dispatch: (2, B, 1); wg_x = 128
+fn bsl_i8(w: u32, sh: u32) -> f32 {
+    let b: u32 = (w >> sh) & 255;
+    return (if b >= 128 { (b as i32) - 256 } else { b as i32 }) as f32;
+}
+
+// Q8_0 KV-cache write (68 u32 / 256-dim head = 64 u32 int8x4 + 4 u32 packed-2xF16 group-32 scales!)
+// Dispatch: (2, B, 1); wg_x = 128
 fn basalt_qsa_kv_write_f16(
     K_in: const f32[:],     // [B * 512]
     V_in: const f32[:],     // [B * 512]
@@ -3102,8 +3109,8 @@ fn basalt_qsa_kv_write_f16(
     CosSin: const f32[:],   // [max_seq * 64]
     PosBuf: const u32[:],   // [pos0, pos0 + n_valid]
     cfg: const u32[:],      // [al, max_seq]
-    K_cache: u32[:],        // [10 * max_seq * 256] (packed 2xF16!)
-    V_cache: u32[:]         // [10 * max_seq * 256] (packed 2xF16!)
+    K_cache: u32[:],        // [10 * max_seq * 136] (Q8_0: 2 heads x 68 u32!)
+    V_cache: u32[:]         // [10 * max_seq * 136] (Q8_0: 2 heads x 68 u32!)
 ) {
     gpu_workgroup(128, 1, 1);
     let d2: u32 = gpu_lx();
@@ -3116,9 +3123,15 @@ fn basalt_qsa_kv_write_f16(
     let pos: u32 = PosBuf[0] + b;
     let lane: u32 = d2 & 31;
     let wy: u32 = d2 >> 5;
+    let g: u32 = d2 >> 4;
+    let l16: u32 = d2 & 15;
+    let gb: u32 = g * 16;
 
     var sK: f32[256] = [0.0; 256];
     var sWarp: f32[4] = [0.0; 4];
+    var sAmax: f32[128] = [0.0; 128];
+    var sTmp: u32[256] = [0; 256];
+    var sSc: f32[8] = [0.0; 8];
 
     let kb: u32 = b * 512 + kvh * 256;
     let k0: f32 = K_in[kb + d2 * 2];
@@ -3141,19 +3154,88 @@ fn basalt_qsa_kv_write_f16(
     }
     gpu_barrier();
 
-    let dst: u32 = (al * max_seq + pos) * 256 + kvh * 128 + d2;
-    K_cache[dst] = gpu_pack_f16(sK[d2 * 2], sK[d2 * 2 + 1]);
-    V_cache[dst] = gpu_pack_f16(V_in[kb + d2 * 2], V_in[kb + d2 * 2 + 1]);
+    let head_base: u32 = (al * max_seq + pos) * 136 + kvh * 68;
+
+    // 1. Quantize K -> Q8_0 (group size 32)
+    let kx0: f32 = sK[d2 * 2];
+    let kx1: f32 = sK[d2 * 2 + 1];
+    let ka0: f32 = abs(kx0); let ka1: f32 = abs(kx1);
+    sAmax[d2] = if ka0 > ka1 { ka0 } else { ka1 };
+    gpu_subgroup_barrier();
+    if l16 < 8 { let o: f32 = sAmax[d2 + 8]; if o > sAmax[d2] { sAmax[d2] = o; } }
+    gpu_subgroup_barrier();
+    if l16 < 4 { let o: f32 = sAmax[d2 + 4]; if o > sAmax[d2] { sAmax[d2] = o; } }
+    gpu_subgroup_barrier();
+    if l16 < 2 { let o: f32 = sAmax[d2 + 2]; if o > sAmax[d2] { sAmax[d2] = o; } }
+    gpu_subgroup_barrier();
+    if l16 == 0 { let o: f32 = sAmax[d2 + 1]; if o > sAmax[d2] { sAmax[d2] = o; } }
+    gpu_subgroup_barrier();
+    let kam: f32 = sAmax[gb];
+    let kd: f32 = kam * 0.00787401575;
+    let kinv_d: f32 = if kam > 1.0e-12 { 127.0 / kam } else { 0.0 };
+    var kq0: i32 = floor(kx0 * kinv_d + 0.5) as i32;
+    if kq0 > 127 { kq0 = 127; }
+    if kq0 < -127 { kq0 = -127; }
+    var kq1: i32 = floor(kx1 * kinv_d + 0.5) as i32;
+    if kq1 > 127 { kq1 = 127; }
+    if kq1 < -127 { kq1 = -127; }
+    sTmp[d2 * 2] = (kq0 & 255) as u32;
+    sTmp[d2 * 2 + 1] = (kq1 & 255) as u32;
+    if l16 == 0 { sSc[g] = kd; }
+    gpu_barrier();
+    if (d2 & 1) == 0 {
+        let tb: u32 = d2 * 2;
+        K_cache[head_base + (d2 >> 1)] = sTmp[tb] | (sTmp[tb + 1] << 8) | (sTmp[tb + 2] << 16) | (sTmp[tb + 3] << 24);
+    }
+    if d2 < 4 {
+        K_cache[head_base + 64 + d2] = gpu_pack_f16(sSc[d2 * 2], sSc[d2 * 2 + 1]);
+    }
+    gpu_barrier();
+
+    // 2. Quantize V -> Q8_0 (group size 32)
+    let vx0: f32 = V_in[kb + d2 * 2];
+    let vx1: f32 = V_in[kb + d2 * 2 + 1];
+    let va0: f32 = abs(vx0); let va1: f32 = abs(vx1);
+    sAmax[d2] = if va0 > va1 { va0 } else { va1 };
+    gpu_subgroup_barrier();
+    if l16 < 8 { let o: f32 = sAmax[d2 + 8]; if o > sAmax[d2] { sAmax[d2] = o; } }
+    gpu_subgroup_barrier();
+    if l16 < 4 { let o: f32 = sAmax[d2 + 4]; if o > sAmax[d2] { sAmax[d2] = o; } }
+    gpu_subgroup_barrier();
+    if l16 < 2 { let o: f32 = sAmax[d2 + 2]; if o > sAmax[d2] { sAmax[d2] = o; } }
+    gpu_subgroup_barrier();
+    if l16 == 0 { let o: f32 = sAmax[d2 + 1]; if o > sAmax[d2] { sAmax[d2] = o; } }
+    gpu_subgroup_barrier();
+    let vam: f32 = sAmax[gb];
+    let vd: f32 = vam * 0.00787401575;
+    let vinv_d: f32 = if vam > 1.0e-12 { 127.0 / vam } else { 0.0 };
+    var vq0: i32 = floor(vx0 * vinv_d + 0.5) as i32;
+    if vq0 > 127 { vq0 = 127; }
+    if vq0 < -127 { vq0 = -127; }
+    var vq1: i32 = floor(vx1 * vinv_d + 0.5) as i32;
+    if vq1 > 127 { vq1 = 127; }
+    if vq1 < -127 { vq1 = -127; }
+    sTmp[d2 * 2] = (vq0 & 255) as u32;
+    sTmp[d2 * 2 + 1] = (vq1 & 255) as u32;
+    if l16 == 0 { sSc[g] = vd; }
+    gpu_barrier();
+    if (d2 & 1) == 0 {
+        let tb: u32 = d2 * 2;
+        V_cache[head_base + (d2 >> 1)] = sTmp[tb] | (sTmp[tb + 1] << 8) | (sTmp[tb + 2] << 16) | (sTmp[tb + 3] << 24);
+    }
+    if d2 < 4 {
+        V_cache[head_base + 64 + d2] = gpu_pack_f16(sSc[d2 * 2], sSc[d2 * 2 + 1]);
+    }
 }
 
-// 4-Warp Packed FP16 KV QSA Attention -> Q8_1 (B=1 or B=8!)
+// 4-Warp Q8_0 KV QSA Attention -> Q8_1 (B=1 or B=8!)
 // Dispatch: (16, B, 1); wg_x = 128
 fn basalt_qsa_attn_f16_q8(
     Q_full: const f32[:],   // [B * 8192]
     QK_norm: const f32[:],  // [10 * 512]
     CosSin: const f32[:],   // [max_seq * 64]
-    K_cache: const u32[:],  // [10 * max_seq * 256] (packed 2xF16!)
-    V_cache: const u32[:],  // [10 * max_seq * 256] (packed 2xF16!)
+    K_cache: const u32[:],  // [10 * max_seq * 136] (Q8_0!)
+    V_cache: const u32[:],  // [10 * max_seq * 136] (Q8_0!)
     PosBuf: const u32[:],   // [pos0, pos0 + n_valid]
     cfg: const u32[:],      // [al, max_seq]
     Out_q8: distinct u32[:], // [B * 1024]
@@ -3201,7 +3283,11 @@ fn basalt_qsa_attn_f16_q8(
     }
     gpu_barrier();
 
-    let kv_base: u32 = al * max_seq * 256 + kvh * 128 + d2;
+    let kv_w_base: u32 = al * max_seq * 136 + kvh * 68 + (d2 >> 1);
+    let kv_s_base: u32 = al * max_seq * 136 + kvh * 68 + 64 + (d2 >> 5);
+    let sc_hi: u32 = (d2 >> 4) & 1;
+    let sh0: u32 = (d2 & 1) * 16;
+    let sh1: u32 = sh0 + 8;
     let q_lo: f32 = sQ[d2 * 2];
     let q_hi: f32 = sQ[d2 * 2 + 1];
     var run_m: f32 = -1.0e30;
@@ -3210,22 +3296,30 @@ fn basalt_qsa_attn_f16_q8(
     var out_hi: f32 = 0.0;
     var t: u32 = 0;
     while t + 8 <= cur_len {
-        let k0: u32 = K_cache[kv_base + (t + 0) * 256];
-        let k1: u32 = K_cache[kv_base + (t + 1) * 256];
-        let k2: u32 = K_cache[kv_base + (t + 2) * 256];
-        let k3: u32 = K_cache[kv_base + (t + 3) * 256];
-        let k4: u32 = K_cache[kv_base + (t + 4) * 256];
-        let k5: u32 = K_cache[kv_base + (t + 5) * 256];
-        let k6: u32 = K_cache[kv_base + (t + 6) * 256];
-        let k7: u32 = K_cache[kv_base + (t + 7) * 256];
-        let d0: f32 = gpu_subgroup_add(q_lo * gpu_unpack_f16_lo(k0) + q_hi * gpu_unpack_f16_hi(k0));
-        let d1: f32 = gpu_subgroup_add(q_lo * gpu_unpack_f16_lo(k1) + q_hi * gpu_unpack_f16_hi(k1));
-        let d2v: f32 = gpu_subgroup_add(q_lo * gpu_unpack_f16_lo(k2) + q_hi * gpu_unpack_f16_hi(k2));
-        let d3: f32 = gpu_subgroup_add(q_lo * gpu_unpack_f16_lo(k3) + q_hi * gpu_unpack_f16_hi(k3));
-        let d4: f32 = gpu_subgroup_add(q_lo * gpu_unpack_f16_lo(k4) + q_hi * gpu_unpack_f16_hi(k4));
-        let d5: f32 = gpu_subgroup_add(q_lo * gpu_unpack_f16_lo(k5) + q_hi * gpu_unpack_f16_hi(k5));
-        let d6: f32 = gpu_subgroup_add(q_lo * gpu_unpack_f16_lo(k6) + q_hi * gpu_unpack_f16_hi(k6));
-        let d7: f32 = gpu_subgroup_add(q_lo * gpu_unpack_f16_lo(k7) + q_hi * gpu_unpack_f16_hi(k7));
+        let k0: u32 = K_cache[kv_w_base + (t + 0) * 136]; let ks0w: u32 = K_cache[kv_s_base + (t + 0) * 136];
+        let k1: u32 = K_cache[kv_w_base + (t + 1) * 136]; let ks1w: u32 = K_cache[kv_s_base + (t + 1) * 136];
+        let k2: u32 = K_cache[kv_w_base + (t + 2) * 136]; let ks2w: u32 = K_cache[kv_s_base + (t + 2) * 136];
+        let k3: u32 = K_cache[kv_w_base + (t + 3) * 136]; let ks3w: u32 = K_cache[kv_s_base + (t + 3) * 136];
+        let k4: u32 = K_cache[kv_w_base + (t + 4) * 136]; let ks4w: u32 = K_cache[kv_s_base + (t + 4) * 136];
+        let k5: u32 = K_cache[kv_w_base + (t + 5) * 136]; let ks5w: u32 = K_cache[kv_s_base + (t + 5) * 136];
+        let k6: u32 = K_cache[kv_w_base + (t + 6) * 136]; let ks6w: u32 = K_cache[kv_s_base + (t + 6) * 136];
+        let k7: u32 = K_cache[kv_w_base + (t + 7) * 136]; let ks7w: u32 = K_cache[kv_s_base + (t + 7) * 136];
+        let s0: f32 = if sc_hi == 0 { gpu_unpack_f16_lo(ks0w) } else { gpu_unpack_f16_hi(ks0w) };
+        let s1: f32 = if sc_hi == 0 { gpu_unpack_f16_lo(ks1w) } else { gpu_unpack_f16_hi(ks1w) };
+        let s2: f32 = if sc_hi == 0 { gpu_unpack_f16_lo(ks2w) } else { gpu_unpack_f16_hi(ks2w) };
+        let s3: f32 = if sc_hi == 0 { gpu_unpack_f16_lo(ks3w) } else { gpu_unpack_f16_hi(ks3w) };
+        let s4: f32 = if sc_hi == 0 { gpu_unpack_f16_lo(ks4w) } else { gpu_unpack_f16_hi(ks4w) };
+        let s5: f32 = if sc_hi == 0 { gpu_unpack_f16_lo(ks5w) } else { gpu_unpack_f16_hi(ks5w) };
+        let s6: f32 = if sc_hi == 0 { gpu_unpack_f16_lo(ks6w) } else { gpu_unpack_f16_hi(ks6w) };
+        let s7: f32 = if sc_hi == 0 { gpu_unpack_f16_lo(ks7w) } else { gpu_unpack_f16_hi(ks7w) };
+        let d0: f32  = gpu_subgroup_add((q_lo * bsl_i8(k0, sh0) + q_hi * bsl_i8(k0, sh1)) * s0);
+        let d1: f32  = gpu_subgroup_add((q_lo * bsl_i8(k1, sh0) + q_hi * bsl_i8(k1, sh1)) * s1);
+        let d2v: f32 = gpu_subgroup_add((q_lo * bsl_i8(k2, sh0) + q_hi * bsl_i8(k2, sh1)) * s2);
+        let d3: f32  = gpu_subgroup_add((q_lo * bsl_i8(k3, sh0) + q_hi * bsl_i8(k3, sh1)) * s3);
+        let d4: f32  = gpu_subgroup_add((q_lo * bsl_i8(k4, sh0) + q_hi * bsl_i8(k4, sh1)) * s4);
+        let d5: f32  = gpu_subgroup_add((q_lo * bsl_i8(k5, sh0) + q_hi * bsl_i8(k5, sh1)) * s5);
+        let d6: f32  = gpu_subgroup_add((q_lo * bsl_i8(k6, sh0) + q_hi * bsl_i8(k6, sh1)) * s6);
+        let d7: f32  = gpu_subgroup_add((q_lo * bsl_i8(k7, sh0) + q_hi * bsl_i8(k7, sh1)) * s7);
         if lane == 0 {
             sW8[0 * 4 + wy] = d0; sW8[1 * 4 + wy] = d1; sW8[2 * 4 + wy] = d2v; sW8[3 * 4 + wy] = d3;
             sW8[4 * 4 + wy] = d4; sW8[5 * 4 + wy] = d5; sW8[6 * 4 + wy] = d6;  sW8[7 * 4 + wy] = d7;
@@ -3244,9 +3338,12 @@ fn basalt_qsa_attn_f16_q8(
         run_l = run_l * alpha;
         for j in 0..8 {
             let p: f32 = exp(llama_softmax_shift(sTile[j], tm));
-            let vu: u32 = V_cache[kv_base + (t + (j as u32)) * 256];
-            out_lo = out_lo + p * gpu_unpack_f16_lo(vu);
-            out_hi = out_hi + p * gpu_unpack_f16_hi(vu);
+            let vu: u32 = V_cache[kv_w_base + (t + (j as u32)) * 136];
+            let vsw: u32 = V_cache[kv_s_base + (t + (j as u32)) * 136];
+            let vs: f32 = if sc_hi == 0 { gpu_unpack_f16_lo(vsw) } else { gpu_unpack_f16_hi(vsw) };
+            let ps: f32 = p * vs;
+            out_lo = out_lo + ps * bsl_i8(vu, sh0);
+            out_hi = out_hi + ps * bsl_i8(vu, sh1);
             run_l = run_l + p;
         }
         run_m = tm;
@@ -3254,17 +3351,22 @@ fn basalt_qsa_attn_f16_q8(
         t = t + 8;
     }
     while t < cur_len {
-        let ku: u32 = K_cache[kv_base + t * 256];
-        let dot: f32 = gpu_subgroup_add(q_lo * gpu_unpack_f16_lo(ku) + q_hi * gpu_unpack_f16_hi(ku));
+        let ku: u32 = K_cache[kv_w_base + t * 136];
+        let ksw: u32 = K_cache[kv_s_base + t * 136];
+        let ks: f32 = if sc_hi == 0 { gpu_unpack_f16_lo(ksw) } else { gpu_unpack_f16_hi(ksw) };
+        let dot: f32 = gpu_subgroup_add((q_lo * bsl_i8(ku, sh0) + q_hi * bsl_i8(ku, sh1)) * ks);
         if lane == 0 { sWarp[wy] = dot; }
         gpu_barrier();
         let sc: f32 = (sWarp[0] + sWarp[1] + sWarp[2] + sWarp[3]) * 0.0625;
         let tm: f32 = if sc > run_m { sc } else { run_m };
         let alpha: f32 = exp(run_m - tm);
         let p: f32 = exp(llama_softmax_shift(sc, tm));
-        let vu: u32 = V_cache[kv_base + t * 256];
-        out_lo = out_lo * alpha + p * gpu_unpack_f16_lo(vu);
-        out_hi = out_hi * alpha + p * gpu_unpack_f16_hi(vu);
+        let vu: u32 = V_cache[kv_w_base + t * 136];
+        let vsw: u32 = V_cache[kv_s_base + t * 136];
+        let vs: f32 = if sc_hi == 0 { gpu_unpack_f16_lo(vsw) } else { gpu_unpack_f16_hi(vsw) };
+        let ps: f32 = p * vs;
+        out_lo = out_lo * alpha + ps * bsl_i8(vu, sh0);
+        out_hi = out_hi * alpha + ps * bsl_i8(vu, sh1);
         run_l = run_l * alpha + p;
         run_m = tm;
         gpu_barrier();
@@ -4188,7 +4290,7 @@ fn basalt_qsa_attn_f16_flash(
     }
 
     // 3. FlashAttention-2 Main Loop over KV blocks of BK = 32 tokens (dk=64, dv=64 -> 4 chunks)!
-    let kv_head_base: u32 = al * max_seq * 256 + kvh * 128;
+    let kv_head_base: u32 = al * max_seq * 136 + kvh * 68;
     let r_o: u32 = lx >> 3;         // 0..15 (1 row per thread for register O!)
     let c_o: u32 = (lx & 7) * 4;    // 0, 4, ..., 28 (2x Vec4 per 64-col dv chunk!)
     let s_off0: u32 = r_o * 68 + c_o;
@@ -4207,19 +4309,27 @@ fn basalt_qsa_attn_f16_flash(
         mC = coop_zero_c();
         for dk in 0..4 {
             let d_off: u32 = (dk as u32) * 64;
-            let d2_off: u32 = (dk as u32) * 32;
-            for p in 0..8 {
+            let d4_off: u32 = (dk as u32) * 16;
+            let sc_word: u32 = 64 + (dk as u32);
+            for p in 0..4 {
                 let idx: u32 = (p as u32) * 128 + lx;
-                let kt: u32 = idx >> 5;   // 0..31
-                let c2: u32 = idx & 31;   // 0..31 (pair in 64 dims)
+                let kt: u32 = idx >> 4;   // 0..31
+                let c4: u32 = idx & 15;   // 0..15 (16 u32 = 64 dims)
                 let t_abs: u32 = t0 + kt;
                 if t_abs < total_kv {
-                    let pk: u32 = K_cache[kv_head_base + t_abs * 256 + d2_off + c2];
-                    sKV[kt * 72 + c2 * 2]     = f16_from_f32(gpu_unpack_f16_lo(pk));
-                    sKV[kt * 72 + c2 * 2 + 1] = f16_from_f32(gpu_unpack_f16_hi(pk));
+                    let tb: u32 = kv_head_base + t_abs * 136;
+                    let pk: u32 = K_cache[tb + d4_off + c4];
+                    let sw: u32 = K_cache[tb + sc_word];
+                    let sc: f32 = if c4 < 8 { gpu_unpack_f16_lo(sw) } else { gpu_unpack_f16_hi(sw) };
+                    sKV[kt * 72 + c4 * 4 + 0] = f16_from_f32(bsl_i8(pk, 0) * sc);
+                    sKV[kt * 72 + c4 * 4 + 1] = f16_from_f32(bsl_i8(pk, 8) * sc);
+                    sKV[kt * 72 + c4 * 4 + 2] = f16_from_f32(bsl_i8(pk, 16) * sc);
+                    sKV[kt * 72 + c4 * 4 + 3] = f16_from_f32(bsl_i8(pk, 24) * sc);
                 } else {
-                    sKV[kt * 72 + c2 * 2]     = z16;
-                    sKV[kt * 72 + c2 * 2 + 1] = z16;
+                    sKV[kt * 72 + c4 * 4 + 0] = z16;
+                    sKV[kt * 72 + c4 * 4 + 1] = z16;
+                    sKV[kt * 72 + c4 * 4 + 2] = z16;
+                    sKV[kt * 72 + c4 * 4 + 3] = z16;
                 }
             }
             gpu_barrier();
@@ -4268,19 +4378,27 @@ fn basalt_qsa_attn_f16_flash(
         // 3C. 4-Warp CoopMat O[16 x 256] = alpha * O + P[16 x 32] @ V[32 x 256] (4x dv=64 chunks -> registers!)
         let al_r: f32 = sAlpha[r_o];
         for dv in 0..4 {
-            let d2_off: u32 = (dv as u32) * 32;
-            for p in 0..8 {
+            let d4_off: u32 = (dv as u32) * 16;
+            let sc_word: u32 = 64 + (dv as u32);
+            for p in 0..4 {
                 let idx: u32 = (p as u32) * 128 + lx;
-                let vt: u32 = idx >> 5;
-                let c2: u32 = idx & 31;
+                let vt: u32 = idx >> 4;
+                let c4: u32 = idx & 15;
                 let t_abs: u32 = t0 + vt;
                 if t_abs < total_kv {
-                    let pk: u32 = V_cache[kv_head_base + t_abs * 256 + d2_off + c2];
-                    sKV[vt * 72 + c2 * 2]     = f16_from_f32(gpu_unpack_f16_lo(pk));
-                    sKV[vt * 72 + c2 * 2 + 1] = f16_from_f32(gpu_unpack_f16_hi(pk));
+                    let tb: u32 = kv_head_base + t_abs * 136;
+                    let pk: u32 = V_cache[tb + d4_off + c4];
+                    let sw: u32 = V_cache[tb + sc_word];
+                    let sc: f32 = if c4 < 8 { gpu_unpack_f16_lo(sw) } else { gpu_unpack_f16_hi(sw) };
+                    sKV[vt * 72 + c4 * 4 + 0] = f16_from_f32(bsl_i8(pk, 0) * sc);
+                    sKV[vt * 72 + c4 * 4 + 1] = f16_from_f32(bsl_i8(pk, 8) * sc);
+                    sKV[vt * 72 + c4 * 4 + 2] = f16_from_f32(bsl_i8(pk, 16) * sc);
+                    sKV[vt * 72 + c4 * 4 + 3] = f16_from_f32(bsl_i8(pk, 24) * sc);
                 } else {
-                    sKV[vt * 72 + c2 * 2]     = z16;
-                    sKV[vt * 72 + c2 * 2 + 1] = z16;
+                    sKV[vt * 72 + c4 * 4 + 0] = z16;
+                    sKV[vt * 72 + c4 * 4 + 1] = z16;
+                    sKV[vt * 72 + c4 * 4 + 2] = z16;
+                    sKV[vt * 72 + c4 * 4 + 3] = z16;
                 }
             }
             gpu_barrier();

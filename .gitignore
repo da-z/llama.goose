@@ -6,3 +6,4 @@ bin/llama-goose
 *.spv
 *.gguf
 /tmp/
+tasks/

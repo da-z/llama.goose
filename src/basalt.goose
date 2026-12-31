@@ -1040,7 +1040,7 @@ fn run_basalt_gpu(
 
     let L: i64 = 40;
     let V: i64 = 248320;
-    let max_seq_lim: i64 = if use_dflash { 57344 } else { 65536 };
+    let max_seq_lim: i64 = if use_dflash { 81920 } else { 114688 };
     let max_seq_raw: i64 = if max_seq_in >= 512 { max_seq_in } else { 32768 };
     let max_seq: i64 = if max_seq_raw > max_seq_lim { max_seq_lim } else { max_seq_raw };
 
@@ -1155,7 +1155,7 @@ fn run_basalt_gpu(
     let blob_bytes: i64 = 1769488;
     let blob_u32: i64 = blob_bytes / 4; // 442372
     let extra_toks: i64 = if max_seq > 2048 { max_seq - 2048 } else { 0 };
-    let kv_bpt: i64 = 20736 + (if use_mtp { 2048 } else { 0 }) + (if use_dflash { 5632 } else { 0 });
+    let kv_bpt: i64 = 11136 + (if use_mtp { 2048 } else { 0 }) + (if use_dflash { 5632 } else { 0 });
     let kv_exp_delta: i64 = (extra_toks * kv_bpt + blob_bytes - 1) / blob_bytes + (if extra_toks > 0 { 32 } else { 0 });
     let raw_vram_cap: i64 = 6900 - kv_exp_delta;
     let vram_cap: i64 = if raw_vram_cap < 6016 { 6016 } else if raw_vram_cap > 6900 { 6900 } else { raw_vram_cap };
@@ -1341,8 +1341,8 @@ fn run_basalt_gpu(
     // 3. Allocate state + B=1 & B=8 scratch buffers
     let b_gdn_cst = vk_buf_create(30 * 3 * 8192 * 4);
     let b_gdn_sst = vk_buf_create(30 * 32 * 128 * 128 * 4);
-    let b_k_cache = vk_buf_create(10 * max_seq * 2 * 128 * 4);
-    let b_v_cache = vk_buf_create(10 * max_seq * 2 * 128 * 4);
+    let b_k_cache = vk_buf_create(10 * max_seq * 2 * 68 * 4);
+    let b_v_cache = vk_buf_create(10 * max_seq * 2 * 68 * 4);
     let b_ple_cst = vk_buf_create(9 * 8192 * 4);
     let b_cossin  = vk_buf_create(max_seq * 64 * 4);
     var cs_h: f32[>..] = []; cs_h.resize(max_seq * 64, 0.0);
