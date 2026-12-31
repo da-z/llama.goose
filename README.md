@@ -67,7 +67,7 @@ If a repository is gated, sign in once with `hf auth login`.
 
 | Model | Format | Size | Min VRAM / RAM | Best for | Hugging Face download command |
 | --- | --- | ---: | ---: | --- | --- |
-| **Qwen4 35B-A3B NVFP4 (Official Basalt)** | `.basalt` (NVFP4 + built-in DFlash-2 & MTP) | ~34 GB disk | 16 GB VRAM + 32 GB RAM | Flagship coding & reasoning (`197–295 tok/s` via PCIe 5.0 tiering) | See official releases at [jesdga95/basalt](https://github.com/jesdga95/basalt) |
+| **Qwen4 35B-A3B NVFP4 (Official Basalt)** | `.basalt` (NVFP4 + built-in DFlash-2 & MTP) | ~34 GB disk | 16 GB VRAM + 32 GB RAM | Flagship coding & reasoning (`197–295 tok/s` via PCIe 5.0 tiering) | `hf download jesdga/Qwen4-35B-A3B-Basalt Qwen4-35B-A3B-NVFP4.basalt --local-dir ./models` ([HF](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt)) |
 | **Qwen4 35B-A3B NVFP4 (Uncensored)** | `.basalt` (NVFP4 + built-in DFlash-2 & MTP) | ~34 GB disk | 16 GB VRAM + 32 GB RAM | Uncensored Qwen4 35B-A3B variant | `hf download da-z/Qwen4-35B-A3B-Uncensored-NVFP4-Basalt Qwen4-35B-A3B-Uncensored-NVFP4.basalt --local-dir ./models` |
 | **Inkling 2 Mini NVFP4 (Uncensored)** | `.basalt` (NVFP4) | Compact | 8–16 GB VRAM | Fast uncensored `.basalt` variant | `hf download da-z/Inkling-2-Mini-Uncensored-NVFP4-Basalt --local-dir ./models/inkling-2-mini` |
 | **Loyal Puli 1.5 30B** | GGUF `TQ1_G` (1.60 bpw ternary) | ~7 GB | 8 GB VRAM | High-throughput 30B MoE (`79–350 tok/s`) | `hf download LoyalAI/Loyal-Puli-1.5-30B-GGUF Loyal-Puli-1.5-30B-TQ1_G.gguf --local-dir ./models` |
