@@ -3,7 +3,7 @@
 > [!WARNING]
 > **Experimental project:** `llama.goose` is under active development. APIs, file layouts, CLI flags, and behavior may change without notice. It is not intended for production use.
 
-A clean-room, AnTT-verified LLM inference engine written in pure [Goose](https://github.com/aardappel/goose), inspired by [llama.cpp](https://github.com/ggml-org/llama.cpp) and [basalt](https://github.com/jesdga95/basalt). It runs GGUF v2/v3, `.basalt` v2/v3 (NVFP4 + DFlash-2 / MTP), and Hugging Face `safetensors` (including MLX 4-bit and 8-bit) models on Vulkan 1.4 GPUs, native Apple Silicon Metal, and x86-64 SIMD CPUs with no Python, CUDA, C++, or hand-written GLSL dependencies.
+A clean-room, AnTT-verified LLM inference engine written in pure [Goose](https://github.com/aardappel/goose), inspired by [llama.cpp](https://github.com/ggml-org/llama.cpp) and [basalt](https://github.com/jesdga95/basalt). It runs GGUF v2/v3, `.basalt` v2/v3 (NVFP4 + DFlash-2 / MTP), and Hugging Face `safetensors` (including MLX 4-bit and 8-bit) models on **CUDA (PTX + CUDA Graphs + Blackwell FP4)**, **ROCm/HIP (HIPRTC + HIP Graphs)**, **Vulkan 1.4**, **Apple Silicon Metal**, and **x86-64 SIMD CPUs** on Linux, Windows, and macOS — with no Python, C++, CUDA Toolkit, ROCm SDK, or hand-written GLSL dependencies.
 
 **Website:** [da-z.github.io/llama.goose](https://da-z.github.io/llama.goose/) · **Releases:** [github.com/da-z/llama.goose/releases](https://github.com/da-z/llama.goose/releases)
 
@@ -16,27 +16,35 @@ A clean-room, AnTT-verified LLM inference engine written in pure [Goose](https:/
 | GGUF v2/v3 (`src/gguf.goose`) | Pure-Goose parser and BPE encoder | Reads `F32`, `F16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q8_0`, `Q4_K`, `Q6_K` (plus compile-tested `Q5_K`), `TQ1_G` (`Loyal Puli 1.5`), and `PTQ1_S` (`Pack of Pups`). Non-`Q4_0` standard GGUF weights are lossily repacked to symmetric Group-32 `Q4_0` at load time. Supports untied `output.weight`, architecture metadata, `tokenizer.ggml.tokens`, and `tokenizer.ggml.merges` via FNV-1a hash tables (`--prompt`, `--n-gen`, `--max-seq`, `--profile`). |
 | `.basalt` v2/v3 (`src/basalt_fmt.goose`, `src/basalt.goose`, `src/inkling2.goose`, `src/qwen_mtp.goose`) | Native `"BASALTMF"` NVFP4 engines (Qwen4 35B-A3B + Inkling 2 Mini) | 6-bank VRAM and host-mapped PCIe 5.0 NVFP4 expert tiering, Belady topic-aware prefill pre-warming, TinyLFU adaptive GPU VRAM swapping, optional Lagrangian rate-distortion VRAM routing (`--route-prior`), built-in 5-layer `Q8_0` DFlash-2 (`--dflash`) or 1-layer `Q8_0`+`Q2_0` MTP (`--mtp`, `--mtp-th`) speculative decoding + `SuffixDrafter`, `B=512` cooperative-matrix prefill, and native 24L/48-visit looped Inkling 2 Mini execution with embedded 5-layer DFlash-2 block-diffusion drafting and batched `B=8` expert-grouped verification (Block AttnRes, 4-tap ShortConv, 3-way parallel low-rank loop controllers, relative bias, sink, and softcapped NVFP4 MoE). |
 | Hugging Face `safetensors` and MLX (`src/safetensors.goose`) | File or model-directory loader | Accepts a `model.safetensors` file or model directory (`--model /path/to/model_dir`), parses sibling `config.json` and `tokenizer.json` (both `"a b"` and `["a", "b"]` merges, `added_tokens`, and UTF-8 JSON escapes), dequantizes `BF16`/`F16`/`F32` and MLX 4-bit/8-bit (`U32` + `.scales` + `.biases`, `group_size=32/64/128`) in parallel (`par for`), and permutes HF half-rotated RoPE rows into GGUF interleaved order. |
-| Vulkan 1.4 GPU (`gpu/` + `goose-tensor`) | 186 model shaders across 11 modules + 15 dual-target `goose-tensor` shaders | Compiled via `goose-antt compile-gpu` (`7` Llama, `19` Puli, `11` DFlash-2, `18` Pups `B=1`, `23` Pups `B=8`, `9` Qwen DFlash-2, `9` Qwen MTP, `49` Basalt, `15` Inkling 2 `B=1`, `18` Inkling 2 `B=8`, and `8` Inkling 2 DFlash-2 shaders, plus 15 shared GEMM/quantize/copy shaders from `da-z/goose-tensor`). Uses `requiredSubgroupSize = 32`, `VK_KHR_cooperative_matrix`, hardware DP4A (`dotPacked4x8EXT`), 128-bit `uvec4` loads, unlimited-length online FlashAttention, deduplicated `VkPipeline` cache, persistent staging buffer, dedicated async DMA transfer queue, and pre-recorded multi-slot command buffers. All shaders pass static `gpu-check` with shared memory (SMEM) `<= 32 KB` on `.basalt`, `inkling2`, `qwen_mtp`, and `goose-tensor` and `<= 5,696 B` on Llama, Puli, and DFlash-2. |
+| CUDA PTX + Graphs (`--target cuda`) | Same `.goose` kernels compiled to PTX (`sm_89` / Blackwell `sm_120a`) | Dynamically loads `libcuda.so.1` (Linux) or `nvcuda.dll` (Windows) with zero `libcudart` dependency. Executes barrier-grouped parallel CUDA Graph DAGs and native Blackwell `cvt.rn.f16x2.e2m1x2` + `__hfma2` FP4 MoE (`165–190 tok/s` on Inkling 2 Mini at 32K context on RTX 5080). |
+| ROCm/HIP + Graphs (`--target hip`) | Same `.goose` kernels compiled to zero-header HIP C | Dynamically loads `libamdhip64.so` + `libhiprtc.so` (Linux) or `amdhip64.dll` + `hiprtc64.dll` (Windows) with zero ROCm SDK link dependencies. Compiles for the detected AMD architecture via HIPRTC (`gfx1036` / RDNA 2/3/4 / CDNA) and runs parallel HIP Graph DAGs. Override backend selection with `LLAMA_GOOSE_BACKEND=hip\|vulkan`. |
+| Vulkan 1.4 GPU (`gpu/` + `goose-tensor`) | 186 model shaders across 11 modules + 15 dual-target `goose-tensor` shaders | Compiled via `goose-antt compile-gpu`. Dynamically loads `libvulkan.so.1` (Linux) or `vulkan-1.dll` (Windows). Uses `requiredSubgroupSize = 32`, `VK_KHR_cooperative_matrix` (auto-gated for RDNA 2 / older GPUs), hardware DP4A, 128-bit `uvec4` loads, 4-warp Split-T FlashAttention, and pre-recorded multi-slot command buffers. |
 | Apple Silicon Metal (`--target metal`) | Same `.goose` kernels compiled to native MSL | Uses `simdgroup_half8x8` / `simdgroup_multiply_accumulate`, unified `MTLResourceStorageModeShared` memory, and a 256-entry PSO cache with no Objective-C++ or extra linker flags. |
 | AVX-512 / AVX2 CPU (`src/main.goose`, `src/cpu_nvfp4.goose`) | Multi-threaded pure-Goose SIMD kernels | 32-row (`2×16`) dual-accumulator SIMD `Q4_0` GEMV (`simd for l in 16`) with algebraic `-8 * sum(x_g)` bias hoisting, 4-register SIMD GQA attention, parallel SwiGLU, and a zero-gather pure-Goose NVFP4 MoE engine (`68.63 GB/s` on Ryzen 7 9800X3D). |
 | Server & bundled Web UI (`src/server.goose`, `src/ui.goose`) | `honk@v0.4.1` HTTP/SSE + Inertia.js v3 | Single binary ships both the OpenAI-compatible REST/SSE server (`--serve`) and an embedded Web UI (`--ui`, with CSS, JS, Geist fonts, and logo compiled via `embed_file`) supporting queue/steer while streaming, live GPU telemetry, context inspection, and opt-in web browsing. |
 
 ## Installation
 
-### Prebuilt binary (Linux x86_64)
+### Prebuilt binaries (Linux x86_64 and Windows x86_64)
 
-Download the latest self-contained Linux x86_64 release archive from [GitHub Releases](https://github.com/da-z/llama.goose/releases/latest). The binary links only `libc` and `libm`, loads `libvulkan.so.1` dynamically on GPU runs, and dispatches SSE2, AVX2, or AVX-512 automatically at runtime.
+Download the latest self-contained release archive from [GitHub Releases](https://github.com/da-z/llama.goose/releases/latest). The Linux binary links only `libc` and `libm`; the Windows `.exe` links only `KERNEL32`, `WS2_32`, and Windows UCRT. Both load CUDA (`libcuda.so.1` / `nvcuda.dll`), ROCm/HIP (`libamdhip64.so` / `amdhip64.dll`), or Vulkan 1.4 (`libvulkan.so.1` / `vulkan-1.dll`) dynamically at runtime and dispatch SSE2, AVX2, or AVX-512 automatically.
+
+**Linux x86_64:**
 
 ```bash
-curl -fsSLO https://github.com/da-z/llama.goose/releases/latest/download/llama-goose-v0.1.0-linux-x86_64.tar.gz
+curl -fsSLO https://github.com/da-z/llama.goose/releases/latest/download/llama-goose-v0.2.0-linux-x86_64.tar.gz
 curl -fsSLO https://github.com/da-z/llama.goose/releases/latest/download/SHA256SUMS.txt
-sha256sum -c SHA256SUMS.txt
+sha256sum -c --ignore-missing SHA256SUMS.txt
 
-tar -xzf llama-goose-v0.1.0-linux-x86_64.tar.gz
+tar -xzf llama-goose-v0.2.0-linux-x86_64.tar.gz
 install -Dm755 llama-goose ~/.local/bin/llama-goose
 ```
 
-For Vulkan GPU inference on Linux, ensure a Vulkan 1.4 driver (`libvulkan.so.1`) is installed (NVIDIA 570+, Mesa RADV, or Intel ANV). CPU inference (`--cpu`) requires no GPU driver.
+**Windows x86_64:**
+
+Download `llama-goose-v0.2.0-windows-x86_64.zip` from [GitHub Releases](https://github.com/da-z/llama.goose/releases/latest), extract `llama-goose.exe`, and run it directly from PowerShell or Command Prompt (`llama-goose.exe --model ... --gpu`).
+
+For GPU inference, only the standard vendor graphics driver is required (NVIDIA driver for CUDA/Vulkan, AMD Adrenalin/ROCm or Mesa RADV for HIP/Vulkan, Intel ANV for Vulkan). CPU inference (`--cpu`) requires no GPU driver.
 
 ### Build from source (Linux and macOS Apple Silicon)
 
