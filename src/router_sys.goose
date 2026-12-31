@@ -21,3 +21,5 @@ extern fn rt_stream_take_done(out_model: u8[:], out_prompt: u8[:], out_tail: u8[
 extern fn rt_poll_gpu_csv(out_csv: u8[:]) -> i64;
 extern fn rt_read_host_hw(out_nums: i64[:], out_cpu: u8[:]) -> i64;
 extern fn rt_http_post_form(url: const u8[:], form_body: const u8[:], out_body: u8[:]) -> i64;
+extern fn rt_now_ymd(out: u8[:]) -> i64;
+extern fn rt_run_self_capture(args_nul: const u8[:], out_buf: u8[:]) -> i64;

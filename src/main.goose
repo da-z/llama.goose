@@ -22,6 +22,7 @@ import pups;
 import server;
 import ui;
 import router;
+import bench_cmd;
 import honk from "da-z/honk@v0.4.1";
 import llama_core from "../core";
 import vk_compute from "da-z/goose-gpu@v0.1.0";
@@ -1663,6 +1664,8 @@ fn main() {
     var ui_mode: bool = false;
     var router_mode: bool = false;
     var router_cfg_path: u8[>..] = [];
+    var bench_mode: bool = false;
+    var bench_community: bool = false;
     format(router_cfg_path, "config.json");
     var ui_state_path: u8[>..] = [];
     format(ui_state_path, "state.json");
@@ -1677,6 +1680,8 @@ fn main() {
         if str_eq(abuf, "--cpu") { use_cpu = true; }
         else if str_eq(abuf, "--ui") { ui_mode = true; if serve_port == 0 { serve_port = 8093; } }
         else if str_eq(abuf, "--router") { router_mode = true; }
+        else if str_eq(abuf, "bench") || str_eq(abuf, "--bench") { bench_mode = true; }
+        else if str_eq(abuf, "--community") { bench_community = true; }
         else if str_eq(abuf, "--config") && ai + 1 < argc {
             ai = ai + 1;
             router_cfg_path.resize(0, 0);
@@ -1766,6 +1771,10 @@ fn main() {
 
     if router_mode {
         run_router_server(router_cfg_path, serve_port);
+        return;
+    }
+    if bench_mode {
+        run_bench_cmd(model_path, use_cpu, has_dflash, dflash_path, use_mtp, route_prior, max_seq_arg, n_gen, bench_community);
         return;
     }
     if ui_mode {

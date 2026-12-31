@@ -608,3 +608,73 @@ static int64_t rt_http_post_form(sl_u8 url, sl_u8 form_body, sl_u8 out_body) {
     if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) return -1;
     return total;
 }
+
+static int64_t rt_now_ymd(sl_u8 out) {
+    if (out.len < 11) return 0;
+    time_t t = time(NULL);
+    struct tm tmv;
+    localtime_r(&t, &tmv);
+    int n = snprintf((char *)out.data, (size_t)out.len, "%04d-%02d-%02d",
+                     tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday);
+    return n > 0 ? (int64_t)n : 0;
+}
+
+static int64_t rt_run_self_capture(sl_u8 args_nul, sl_u8 out_buf) {
+    char exe[1024];
+#if defined(__APPLE__)
+    uint32_t sz = sizeof(exe);
+    if (_NSGetExecutablePath(exe, &sz) != 0) return -1;
+#else
+    ssize_t rl = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (rl <= 0) return -1;
+    exe[rl] = '\0';
+#endif
+    char *copy = (char *)malloc((size_t)args_nul.len + 2);
+    if (!copy) return -1;
+    if (args_nul.len > 0) memcpy(copy, args_nul.data, (size_t)args_nul.len);
+    copy[args_nul.len] = '\0';
+    copy[args_nul.len + 1] = '\0';
+
+    char *argv[64];
+    int argc = 0;
+    argv[argc++] = exe;
+    int64_t p = 0;
+    while (p < args_nul.len && argc < 62) {
+        if (copy[p] != '\0') {
+            argv[argc++] = copy + p;
+            while (p < args_nul.len && copy[p] != '\0') p++;
+        }
+        p++;
+    }
+    argv[argc] = NULL;
+
+    int pfd[2];
+    if (pipe(pfd) != 0) { free(copy); return -1; }
+    pid_t pid = fork();
+    if (pid < 0) { close(pfd[0]); close(pfd[1]); free(copy); return -1; }
+    if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], STDOUT_FILENO);
+        dup2(pfd[1], STDERR_FILENO);
+        close(pfd[1]);
+        int dn = open("/dev/null", O_RDONLY);
+        if (dn >= 0) { dup2(dn, STDIN_FILENO); close(dn); }
+        execv(exe, argv);
+        _exit(127);
+    }
+    close(pfd[1]);
+    int64_t total = 0;
+    while (total < out_buf.len) {
+        ssize_t n = read(pfd[0], out_buf.data + total, (size_t)(out_buf.len - total));
+        if (n <= 0) break;
+        total += (int64_t)n;
+    }
+    char drain[2048];
+    while (read(pfd[0], drain, sizeof(drain)) > 0) {}
+    close(pfd[0]);
+    int st = 0;
+    waitpid(pid, &st, 0);
+    free(copy);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) return -1;
+    return total;
+}
