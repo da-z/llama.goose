@@ -3290,7 +3290,6 @@
               </div>
               <div class="hero-hd">
                 <div class="hero-val md">${vramUsed.toFixed(1)}<span class="hero-unit"> / ${vramTotal.toFixed(1)} GB</span></div>
-                ${tel.loaded_model ? '<button type="button" class="btn sm danger" data-unload-btn>Unload</button>' : ""}
               </div>
               <div class="meter-stack">
                 <div class="meter">
