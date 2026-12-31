@@ -842,23 +842,26 @@
     let text = stripToolCallsForDisplay(raw);
     let thinkHtml = "";
 
-    const thinkMatch = text.match(/<think>([\s\S]*?)(<\/think>|$)/);
-    if (thinkMatch) {
-      const thinkBody = thinkMatch[1].trim();
-      const closed = thinkMatch[2] === "</think>";
-      text = text.replace(thinkMatch[0], "").trimStart();
-      if (thinkBody) {
-        const isOpen = typeof thinkOpenOverride === "boolean" ? thinkOpenOverride : !closed;
-        thinkHtml = `<details class="think-block"${isOpen ? " open" : ""}><summary class="think-trigger"><span class="${closed ? "" : "shimmer-label"}">Thinking</span><span class="think-chev">${ICONS.chev}</span></summary><div class="think-body">${esc(thinkBody)}</div></details>`;
-      }
-    } else if (text.includes("</think>")) {
+    const thinkParts = [];
+    let allClosed = true;
+    // Handle a leading unclosed-open tag (model started directly inside thinking and emitted </think>)
+    if (!text.includes("<think>") && text.includes("</think>")) {
       const idx = text.indexOf("</think>");
-      const thinkBody = text.slice(0, idx).trim();
+      const part = text.slice(0, idx).trim();
+      if (part) thinkParts.push(part);
       text = text.slice(idx + 8).trimStart();
-      if (thinkBody) {
-        const isOpen = typeof thinkOpenOverride === "boolean" ? thinkOpenOverride : false;
-        thinkHtml = `<details class="think-block"${isOpen ? " open" : ""}><summary class="think-trigger"><span>Thinking</span><span class="think-chev">${ICONS.chev}</span></summary><div class="think-body">${esc(thinkBody)}</div></details>`;
-      }
+    } else {
+      text = text.replace(/<think>([\s\S]*?)(<\/think>|$)/g, (_, inner, closeTag) => {
+        const part = String(inner || "").trim();
+        if (part) thinkParts.push(part);
+        if (closeTag !== "</think>") allClosed = false;
+        return "";
+      }).trimStart();
+    }
+    if (thinkParts.length > 0) {
+      const thinkBody = thinkParts.join("\n\n");
+      const isOpen = typeof thinkOpenOverride === "boolean" ? thinkOpenOverride : !allClosed;
+      thinkHtml = `<details class="think-block"${isOpen ? " open" : ""}><summary class="think-trigger"><span class="${allClosed ? "" : "shimmer-label"}">Thinking</span><span class="think-chev">${ICONS.chev}</span></summary><div class="think-body">${esc(thinkBody)}</div></details>`;
     }
 
     const segs = [];
@@ -2704,9 +2707,10 @@
         userTok += estTok(m.content);
       } else if (m.role === "assistant") {
         const raw = String(m.content || "");
-        const tm = raw.match(/<think>([\s\S]*?)(<\/think>|$)/);
-        if (tm) thinkTok += estTok(tm[1]);
-        asstTok += estTok(stripToolCallsForDisplay(raw).replace(/<think>[\s\S]*?(<\/think>|$)/, ""));
+        for (const tm of raw.matchAll(/<think>([\s\S]*?)(<\/think>|$)/g)) {
+          thinkTok += estTok(tm[1]);
+        }
+        asstTok += estTok(stripToolCallsForDisplay(raw).replace(/<think>[\s\S]*?(<\/think>|$)/g, ""));
         if (Array.isArray(m.toolHistory)) {
           for (const h of m.toolHistory) toolResTok += estTok(h.content);
         }
