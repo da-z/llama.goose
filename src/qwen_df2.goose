@@ -14,6 +14,14 @@ import qwen_df2_shaders from "../gpu/qwen_df2";
 import basalt_shaders from "../gpu/basalt";
 import tensor from "da-z/goose-tensor@v0.1.0";
 import dflash2_shaders from "../gpu/dflash2";
+import pups_b8_ptx from "../gpu/pups_b8_ptx";
+import qwen_df2_ptx from "../gpu/qwen_df2_ptx";
+import basalt_ptx from "../gpu/basalt_ptx";
+import dflash2_ptx from "../gpu/dflash2_ptx";
+
+fn qdf2_pipe(vk_s: const u8[:], cu_s: const u8[:], n_ro: i64, n_rw: i64) -> i64 {
+    return vk_pipe_create(if vk_is_cuda() != 0 { cu_s } else { vk_s }, n_ro, n_rw);
+}
 
 root struct QwenDf2 {
     ok: bool,
@@ -367,11 +375,11 @@ fn qdf2_init_from_basalt(
     // Record Slot 1: KV Inject (runs after target prefill or target verify accept!)
     let is_apple = goose_is_apple() != 0;
     let q8_div: u32 = if is_apple { 64 } else { 4 };
-    let p_qf = vk_pipe_create(SHADER_QDF2_QUANT_FEAT_B8, 1, 2);
+    let p_qf = qdf2_pipe(SHADER_QDF2_QUANT_FEAT_B8, SHADER_QDF2_QUANT_FEAT_B8_PTX, 1, 2);
     vk_pipe_bind(p_qf, [df.b_tfeat], [b_tf_q8, b_tf_db]);
-    let p_fc = if is_apple { tensor_pipe_gemm_q8_0_b8_coop() } else { vk_pipe_create(SHADER_PUPS_GEMM_Q8_0_B8, 5, 1) };
+    let p_fc = if is_apple { tensor_pipe_gemm_q8_0_b8_coop() } else { qdf2_pipe(SHADER_PUPS_GEMM_Q8_0_B8, SHADER_PUPS_GEMM_Q8_0_B8_PTX, 5, 1) };
     vk_pipe_bind(p_fc, [b_tf_q8, b_tf_db, b_fc_q, b_fc_s, qdf2_u32_4(2048, 320, 0, 0)], [b_h_raw]);
-    let p_hn = vk_pipe_create(SHADER_QDF2_RMSNORM_Q8_B8, 3, 3);
+    let p_hn = qdf2_pipe(SHADER_QDF2_RMSNORM_Q8_B8, SHADER_QDF2_RMSNORM_Q8_B8_PTX, 3, 3);
     vk_pipe_bind(p_hn, [b_h_raw, b_norms, qdf2_u32_1(10 * 2048)], [b_xn, b_xn_q8, b_xn_db]);
 
     vk_cmd_select(1);
@@ -381,11 +389,11 @@ fn qdf2_init_from_basalt(
     vk_cmd_dispatch(p_hn, 1, 8, 1); vk_cmd_barrier();
     for l in 0..L {
         let lu = l as u32;
-        let pk = vk_pipe_create(SHADER_PUPS_GEMM_Q8_0_B8, 5, 1);
+        let pk = qdf2_pipe(SHADER_PUPS_GEMM_Q8_0_B8, SHADER_PUPS_GEMM_Q8_0_B8_PTX, 5, 1);
         vk_pipe_bind(pk, [b_xn_q8, b_xn_db, b_k_q, b_k_s, qdf2_u32_4(256, 64, lu * 256 * 128, lu * 256 * 32)], [b_k]);
-        let pv = vk_pipe_create(SHADER_PUPS_GEMM_Q8_0_B8, 5, 1);
+        let pv = qdf2_pipe(SHADER_PUPS_GEMM_Q8_0_B8, SHADER_PUPS_GEMM_Q8_0_B8_PTX, 5, 1);
         vk_pipe_bind(pv, [b_xn_q8, b_xn_db, b_v_q, b_v_s, qdf2_u32_4(256, 64, lu * 256 * 128, lu * 256 * 32)], [b_v]);
-        let pi = vk_pipe_create(SHADER_QDF2_KV_INJECT, 6, 2);
+        let pi = qdf2_pipe(SHADER_QDF2_KV_INJECT, SHADER_QDF2_KV_INJECT_PTX, 6, 2);
         vk_pipe_bind(pi, [b_k, b_v, b_kn, b_cossin, df.b_dyn_inj, qdf2_u32_2(lu, max_seq as u32)], [df.b_k_cache, df.b_v_cache]);
         vk_cmd_dispatch(pk, 64, 1, 1);
         vk_cmd_dispatch(pv, 64, 1, 1); vk_cmd_barrier();
@@ -394,9 +402,9 @@ fn qdf2_init_from_basalt(
     vk_cmd_end();
 
     // Record Slot 2: 5-Layer DFlash-2 Draft + Target LM Head + Argmax (B=8 tokens!)
-    let p_sw = vk_pipe_create(SHADER_PUPS_SILU_Q8_B8, 3, 2);
+    let p_sw = qdf2_pipe(SHADER_PUPS_SILU_Q8_B8, SHADER_PUPS_SILU_Q8_B8_PTX, 3, 2);
     vk_pipe_bind(p_sw, [b_fg, b_fu, qdf2_u32_3(1, 6144, 6144)], [b_sw_q8, b_sw_db]);
-    let p_fn = vk_pipe_create(SHADER_QDF2_RMSNORM_Q8_B8, 3, 3);
+    let p_fn = qdf2_pipe(SHADER_QDF2_RMSNORM_Q8_B8, SHADER_QDF2_RMSNORM_Q8_B8_PTX, 3, 3);
     vk_pipe_bind(p_fn, [df.b_df_x, b_norms, qdf2_u32_1(11 * 2048)], [b_xn, b_xn_q8, b_xn_db]);
     var lm_use_coop = false;
     var p_lm: i64 = -1;
@@ -411,60 +419,60 @@ fn qdf2_init_from_basalt(
         p_lm = if head_is_i8 {
             tensor_pipe_gemm_i8_dp4a_b8()
         } else {
-            vk_pipe_create(SHADER_PUPS_GEMM_Q8_0_B8, 5, 1)
+            qdf2_pipe(SHADER_PUPS_GEMM_Q8_0_B8, SHADER_PUPS_GEMM_Q8_0_B8_PTX, 5, 1)
         };
         let lm_cfg = if head_is_i8 { qdf2_u32_4(V as u32, 128, 0, 0) } else { qdf2_u32_4(V as u32, 64, 0, 0) };
         vk_pipe_bind(p_lm, [b_xn_q8, b_xn_db, b_lm_q, b_lm_s, lm_cfg], [b_logits]);
     }
-    let p_sel = vk_pipe_create(SHADER_PUPS_GEMM_F16_B8, 3, 1);
+    let p_sel = qdf2_pipe(SHADER_PUPS_GEMM_F16_B8, SHADER_PUPS_GEMM_F16_B8_PTX, 3, 1);
     vk_pipe_bind(p_sel, [b_xn, b_sel_w, qdf2_u32_5(256, 2048, 0, 1, 256)], [df.b_sel_gate]);
-    let p_a1 = vk_pipe_create(SHADER_PUPS_ARGMAX_P1_B8, 2, 2);
+    let p_a1 = qdf2_pipe(SHADER_PUPS_ARGMAX_P1_B8, SHADER_PUPS_ARGMAX_P1_B8_PTX, 2, 2);
     vk_pipe_bind(p_a1, [b_logits, qdf2_u32_1(V as u32)], [b_pval, b_pidx]);
-    let p_a2 = vk_pipe_create(SHADER_PUPS_ARGMAX_P2_B8, 2, 1);
+    let p_a2 = qdf2_pipe(SHADER_PUPS_ARGMAX_P2_B8, SHADER_PUPS_ARGMAX_P2_B8_PTX, 2, 1);
     vk_pipe_bind(p_a2, [b_pval, b_pidx], [df.b_df_toks]);
-    let p_t1 = vk_pipe_create(SHADER_DF2_TOPK16_P1, 2, 2);
+    let p_t1 = qdf2_pipe(SHADER_DF2_TOPK16_P1, SHADER_DF2_TOPK16_P1_PTX, 2, 2);
     vk_pipe_bind(p_t1, [b_logits, qdf2_u32_1(V as u32)], [b_pval, b_pidx]);
-    let p_t2 = vk_pipe_create(SHADER_DF2_TOPK16_P2, 2, 2);
+    let p_t2 = qdf2_pipe(SHADER_DF2_TOPK16_P2, SHADER_DF2_TOPK16_P2_PTX, 2, 2);
     vk_pipe_bind(p_t2, [b_pval, b_pidx], [df.b_top16_val, df.b_top16_idx]);
 
     vk_cmd_select(2);
     vk_cmd_begin_reusable();
     for l in 0..L {
         let lu = l as u32;
-        let pn1 = vk_pipe_create(SHADER_QDF2_RMSNORM_Q8_B8, 3, 3);
+        let pn1 = qdf2_pipe(SHADER_QDF2_RMSNORM_Q8_B8, SHADER_QDF2_RMSNORM_Q8_B8_PTX, 3, 3);
         vk_pipe_bind(pn1, [df.b_df_x, b_norms, qdf2_u32_1(lu * 2048)], [b_xn, b_xn_q8, b_xn_db]);
-        let pq = if is_apple { tensor_pipe_gemm_q8_0_b8_coop() } else { vk_pipe_create(SHADER_PUPS_GEMM_Q8_0_B8, 5, 1) };
+        let pq = if is_apple { tensor_pipe_gemm_q8_0_b8_coop() } else { qdf2_pipe(SHADER_PUPS_GEMM_Q8_0_B8, SHADER_PUPS_GEMM_Q8_0_B8_PTX, 5, 1) };
         vk_pipe_bind(pq, [b_xn_q8, b_xn_db, b_q_q, b_q_s, qdf2_u32_4(2048, 64, lu * 2048 * 128, lu * 2048 * 32)], [b_q]);
-        let pk = vk_pipe_create(SHADER_PUPS_GEMM_Q8_0_B8, 5, 1);
+        let pk = qdf2_pipe(SHADER_PUPS_GEMM_Q8_0_B8, SHADER_PUPS_GEMM_Q8_0_B8_PTX, 5, 1);
         vk_pipe_bind(pk, [b_xn_q8, b_xn_db, b_k_q, b_k_s, qdf2_u32_4(256, 64, lu * 256 * 128, lu * 256 * 32)], [b_k]);
-        let pv = vk_pipe_create(SHADER_PUPS_GEMM_Q8_0_B8, 5, 1);
+        let pv = qdf2_pipe(SHADER_PUPS_GEMM_Q8_0_B8, SHADER_PUPS_GEMM_Q8_0_B8_PTX, 5, 1);
         vk_pipe_bind(pv, [b_xn_q8, b_xn_db, b_v_q, b_v_s, qdf2_u32_4(256, 64, lu * 256 * 128, lu * 256 * 32)], [b_v]);
-        let pdk = vk_pipe_create(SHADER_QDF2_DRAFT_KV_B8, 6, 2);
+        let pdk = qdf2_pipe(SHADER_QDF2_DRAFT_KV_B8, SHADER_QDF2_DRAFT_KV_B8_PTX, 6, 2);
         vk_pipe_bind(pdk, [b_k, b_v, b_kn, b_cossin, df.b_dyn_drf, qdf2_u32_1(lu)], [b_kd, b_vd]);
-        let pat = vk_pipe_create(SHADER_QDF2_ATTN_B8, 9, 2);
+        let pat = qdf2_pipe(SHADER_QDF2_ATTN_B8, SHADER_QDF2_ATTN_B8_PTX, 9, 2);
         vk_pipe_bind(pat, [b_q, b_qn, b_cossin, df.b_k_cache, df.b_v_cache, b_kd, b_vd, df.b_dyn_drf, qdf2_u32_2(lu, max_seq as u32)], [b_ao_q8, b_ao_db]);
-        let po = if is_apple { tensor_pipe_gemm_q8_0_b8_coop() } else { vk_pipe_create(SHADER_PUPS_GEMM_Q8_0_B8, 5, 1) };
+        let po = if is_apple { tensor_pipe_gemm_q8_0_b8_coop() } else { qdf2_pipe(SHADER_PUPS_GEMM_Q8_0_B8, SHADER_PUPS_GEMM_Q8_0_B8_PTX, 5, 1) };
         vk_pipe_bind(po, [b_ao_q8, b_ao_db, b_o_q, b_o_s, qdf2_u32_4(2048, 64, lu * 2048 * 128, lu * 2048 * 32)], [b_sub]);
-        let pkp1 = vk_pipe_create(SHADER_PUPS_GEMM_F16_B8, 3, 1);
+        let pkp1 = qdf2_pipe(SHADER_PUPS_GEMM_F16_B8, SHADER_PUPS_GEMM_F16_B8_PTX, 3, 1);
         vk_pipe_bind(pkp1, [b_xn, b_kproj, qdf2_u32_5(512, 2048, (lu * 2) * 512 * 1024, 1, 512)], [b_kp]);
-        let ppre1 = vk_pipe_create(SHADER_QDF2_PRE_CONV_Q8_B8, 4, 2);
+        let ppre1 = qdf2_pipe(SHADER_QDF2_PRE_CONV_Q8_B8, SHADER_QDF2_PRE_CONV_Q8_B8_PTX, 4, 2);
         vk_pipe_bind(ppre1, [b_xn, b_kp, b_basek, qdf2_u32_1((lu * 2) * 8192)], [b_xn_q8, b_xn_db]);
-        let pc1 = vk_pipe_create(SHADER_QDF2_DYN_CONV_ADD_B8, 4, 1);
+        let pc1 = qdf2_pipe(SHADER_QDF2_DYN_CONV_ADD_B8, SHADER_QDF2_DYN_CONV_ADD_B8_PTX, 4, 1);
         vk_pipe_bind(pc1, [b_sub, b_kp, b_basek, qdf2_u32_1((lu * 2) * 8192)], [df.b_df_x]);
 
-        let pn2 = vk_pipe_create(SHADER_QDF2_RMSNORM_Q8_B8, 3, 3);
+        let pn2 = qdf2_pipe(SHADER_QDF2_RMSNORM_Q8_B8, SHADER_QDF2_RMSNORM_Q8_B8_PTX, 3, 3);
         vk_pipe_bind(pn2, [df.b_df_x, b_norms, qdf2_u32_1((5 + lu) * 2048)], [b_xn, b_xn_q8, b_xn_db]);
-        let pg = if is_apple { tensor_pipe_gemm_q8_0_b8_coop() } else { vk_pipe_create(SHADER_PUPS_GEMM_Q8_0_B8, 5, 1) };
+        let pg = if is_apple { tensor_pipe_gemm_q8_0_b8_coop() } else { qdf2_pipe(SHADER_PUPS_GEMM_Q8_0_B8, SHADER_PUPS_GEMM_Q8_0_B8_PTX, 5, 1) };
         vk_pipe_bind(pg, [b_xn_q8, b_xn_db, b_g_q, b_g_s, qdf2_u32_4(6144, 64, lu * 6144 * 128, lu * 6144 * 32)], [b_fg]);
-        let pu = if is_apple { tensor_pipe_gemm_q8_0_b8_coop() } else { vk_pipe_create(SHADER_PUPS_GEMM_Q8_0_B8, 5, 1) };
+        let pu = if is_apple { tensor_pipe_gemm_q8_0_b8_coop() } else { qdf2_pipe(SHADER_PUPS_GEMM_Q8_0_B8, SHADER_PUPS_GEMM_Q8_0_B8_PTX, 5, 1) };
         vk_pipe_bind(pu, [b_xn_q8, b_xn_db, b_u_q, b_u_s, qdf2_u32_4(6144, 64, lu * 6144 * 128, lu * 6144 * 32)], [b_fu]);
-        let pd = if is_apple { tensor_pipe_gemm_q8_0_b8_coop() } else { vk_pipe_create(SHADER_PUPS_GEMM_Q8_0_B8, 5, 1) };
+        let pd = if is_apple { tensor_pipe_gemm_q8_0_b8_coop() } else { qdf2_pipe(SHADER_PUPS_GEMM_Q8_0_B8, SHADER_PUPS_GEMM_Q8_0_B8_PTX, 5, 1) };
         vk_pipe_bind(pd, [b_sw_q8, b_sw_db, b_d_q, b_d_s, qdf2_u32_4(2048, 192, lu * 2048 * 384, lu * 2048 * 96)], [b_sub]);
-        let pkp2 = vk_pipe_create(SHADER_PUPS_GEMM_F16_B8, 3, 1);
+        let pkp2 = qdf2_pipe(SHADER_PUPS_GEMM_F16_B8, SHADER_PUPS_GEMM_F16_B8_PTX, 3, 1);
         vk_pipe_bind(pkp2, [b_xn, b_kproj, qdf2_u32_5(512, 2048, (lu * 2 + 1) * 512 * 1024, 1, 512)], [b_kp]);
-        let ppre2 = vk_pipe_create(SHADER_QDF2_PRE_CONV_Q8_B8, 4, 2);
+        let ppre2 = qdf2_pipe(SHADER_QDF2_PRE_CONV_Q8_B8, SHADER_QDF2_PRE_CONV_Q8_B8_PTX, 4, 2);
         vk_pipe_bind(ppre2, [b_xn, b_kp, b_basek, qdf2_u32_1((lu * 2 + 1) * 8192)], [b_xn_q8, b_xn_db]);
-        let pc2 = vk_pipe_create(SHADER_QDF2_DYN_CONV_ADD_B8, 4, 1);
+        let pc2 = qdf2_pipe(SHADER_QDF2_DYN_CONV_ADD_B8, SHADER_QDF2_DYN_CONV_ADD_B8_PTX, 4, 1);
         vk_pipe_bind(pc2, [b_sub, b_kp, b_basek, qdf2_u32_1((lu * 2 + 1) * 8192)], [df.b_df_x]);
 
         vk_cmd_dispatch(pn1, 1, 8, 1); vk_cmd_barrier();
@@ -528,7 +536,7 @@ fn qdf2_record_prefill_inject_b512(
     let p_fc = tensor_pipe_gemm_q8_0_coop();
     if p_fc < 0 { return false; }
     vk_pipe_bind(p_fc, [b64_tfeat, df.b_fc_q, df.b_fc_s, df.b_dyn_inj, qdf2_u32_4(2048, 320, 0, 0)], [b_h_raw]);
-    let p_hn = vk_pipe_create(SHADER_QDF2_RMSNORM_F32_B512, 4, 1);
+    let p_hn = qdf2_pipe(SHADER_QDF2_RMSNORM_F32_B512, SHADER_QDF2_RMSNORM_F32_B512_PTX, 4, 1);
     vk_pipe_bind(p_hn, [b_h_raw, df.b_norms, df.b_dyn_inj, qdf2_u32_1(10 * 2048)], [b_xn]);
 
     vk_cmd_select(slot_id);
@@ -541,7 +549,7 @@ fn qdf2_record_prefill_inject_b512(
         vk_pipe_bind(pk, [b_xn, df.b_k_q, df.b_k_s, df.b_dyn_inj, qdf2_u32_4(256, 64, lu * 256 * 128, lu * 256 * 32)], [b_k]);
         let pv = tensor_pipe_gemm_q8_0_coop();
         vk_pipe_bind(pv, [b_xn, df.b_v_q, df.b_v_s, df.b_dyn_inj, qdf2_u32_4(256, 64, lu * 256 * 128, lu * 256 * 32)], [b_v]);
-        let pi = vk_pipe_create(SHADER_QDF2_KV_INJECT, 6, 2);
+        let pi = qdf2_pipe(SHADER_QDF2_KV_INJECT, SHADER_QDF2_KV_INJECT_PTX, 6, 2);
         vk_pipe_bind(pi, [b_k, b_v, df.b_kn, df.b_cossin, df.b_dyn_inj, qdf2_u32_2(lu, df.max_seq as u32)], [df.b_k_cache, df.b_v_cache]);
         vk_cmd_dispatch(pk, 4, 8, 1);
         vk_cmd_dispatch(pv, 4, 8, 1); vk_cmd_barrier();

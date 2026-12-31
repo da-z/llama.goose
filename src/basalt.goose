@@ -23,6 +23,11 @@ import pups_shaders from "../gpu/pups";
 import pups_b8_shaders from "../gpu/pups_b8";
 import basalt_shaders from "../gpu/basalt";
 import qwen_df2_shaders from "../gpu/qwen_df2";
+import pups_ptx from "../gpu/pups_ptx";
+import pups_b8_ptx from "../gpu/pups_b8_ptx";
+import basalt_ptx from "../gpu/basalt_ptx";
+import basalt_fp4_ptx from "../gpu/basalt_fp4_ptx";
+import qwen_df2_ptx from "../gpu/qwen_df2_ptx";
 import tensor from "da-z/goose-tensor@v0.1.0";
 
 struct DenseIdxEntry {
@@ -43,6 +48,10 @@ fn bsl_bench_pipe(pipe: i64, gx: u32, gy: u32, gz: u32, reps: i64) -> f64 {
     let _ = vk_cmd_resubmit_timed();
     let ns = vk_cmd_resubmit_timed();
     return (ns as f64) / 1.0e6 / (reps as f64);
+}
+
+fn bsl_pipe(vk_s: const u8[:], cu_s: const u8[:], n_ro: i64, n_rw: i64) -> i64 {
+    return vk_pipe_create(if vk_is_cuda() != 0 { cu_s } else { vk_s }, n_ro, n_rw);
 }
 
 fn bsl_u32_1(a: u32) -> i64 { let b = vk_buf_create(4); vk_upload_u32(b, [a]); return b; }
@@ -1239,7 +1248,7 @@ fn run_basalt_gpu(
     let max_seq_raw: i64 = if max_seq_in >= 512 { max_seq_in } else { 32768 };
     let max_seq: i64 = if max_seq_raw > max_seq_lim { max_seq_lim } else { max_seq_raw };
 
-    if vk_init() != 0 { print("llama.goose [basalt]: vk_init failed"); goose_file_close(fd); return 1; }
+    if vk_init_cuda() != 0 { print("llama.goose [basalt]: vk_init failed"); goose_file_close(fd); return 1; }
     let t_load0 = clock_ns();
 
     // Parse dense.index & vocab.json
@@ -1352,7 +1361,8 @@ fn run_basalt_gpu(
     let extra_toks: i64 = if max_seq > 2048 { max_seq - 2048 } else { 0 };
     let kv_bpt: i64 = 11136 + (if use_mtp { 2048 } else { 0 }) + (if use_dflash { 5632 } else { 0 });
     let kv_exp_delta: i64 = (extra_toks * kv_bpt + blob_bytes - 1) / blob_bytes + (if extra_toks > 0 { 32 } else { 0 });
-    let raw_vram_cap: i64 = 6900 - kv_exp_delta;
+    let cu_reserve: i64 = if vk_is_cuda() != 0 { 450 } else { 0 };
+    let raw_vram_cap: i64 = 6900 - kv_exp_delta - cu_reserve;
     let vram_cap: i64 = if raw_vram_cap < 6016 { 6016 } else if raw_vram_cap > 6900 { 6900 } else { raw_vram_cap };
     let host_bank_cap: i64 = ((L * 256 - vram_cap) + 1) / 2;
     let b_exp0 = vk_buf_create(2000 * blob_bytes);                // VRAM bank 0 (~3.54 GB)
@@ -1361,7 +1371,7 @@ fn run_basalt_gpu(
     let b_exp3 = vk_buf_create((vram_cap - 6000) * blob_bytes);   // VRAM bank 3
     let b_exp4 = vk_buf_create_host(host_bank_cap * blob_bytes);  // Host bank 4 (pinned)
     let b_exp5 = vk_buf_create_host(host_bank_cap * blob_bytes);  // Host bank 5 (pinned)
-    let b_slot_map = vk_buf_create_host(L * 256 * 4);
+    let b_slot_map = vk_buf_create(L * 256 * 4);
     let use_b8_hybrid: bool = (cpu_moe_max_t > 0) && (goose_is_apple() == 0);
     let b8_cpu_max_t: i64 = if cpu_moe_max_t > 0 { cpu_moe_max_t } else { 0 };
     var host_exp: u32[>..] = [];
@@ -1571,7 +1581,7 @@ fn run_basalt_gpu(
     vk_upload_f32(b_ple_cst, z_buf);
 
     // B=1 scratch
-    let b_res_hc   = vk_buf_create_host(8192 * 4);
+    let b_res_hc   = vk_buf_create(8192 * 4);
     let b_hc_n     = vk_buf_create(8192 * 4);
     let b_hc_nq8   = vk_buf_create(2048 * 4);
     let b_hc_ndb   = vk_buf_create(1024 * 4);
@@ -1602,14 +1612,14 @@ fn run_basalt_gpu(
     let b_sh_db    = vk_buf_create(64 * 4);
     let b_sh_out   = vk_buf_create(2048 * 4);
     let b_sh_gt    = vk_buf_create(4);
-    let b_ple_in   = vk_buf_create_host(2048 * 4);
+    let b_ple_in   = vk_buf_create(2048 * 4);
     let b_ple_ko   = vk_buf_create(8192 * 4);
     let b_ple_vo   = vk_buf_create(2048 * 4);
     let b_logits   = vk_buf_create(V * 4);
     let b_pval     = vk_buf_create(64 * 4);
     let b_pidx     = vk_buf_create(64 * 4);
-    let b_out_tok  = vk_buf_create_host(4);
-    let b_pos_buf  = vk_buf_create_host(8);
+    let b_out_tok  = vk_buf_create(4);
+    let b_pos_buf  = vk_buf_create(8);
 
     // Optional built-in 5L DFlash-2 drafter (Slots 1 & 2)
     var df = QwenDf2 {
@@ -1639,23 +1649,23 @@ fn run_basalt_gpu(
     let b_inj4 = vk_buf_create(4 * 4);
     let b_xn_q8_dummy = vk_buf_create(2048 * 4);
     let b_xn_db_dummy = vk_buf_create(1024 * 4);
-    let p_rt_top = vk_pipe_create(SHADER_BASALT_ROUTER_TOP8, 1, 2);
+    let p_rt_top = bsl_pipe(SHADER_BASALT_ROUTER_TOP8, SHADER_BASALT_ROUTER_TOP8_PTX, 1, 2);
     vk_pipe_bind(p_rt_top, [b_rt_log], [b_top_ids, b_top_w]);
-    let p_qmid   = vk_pipe_create(SHADER_BASALT_QUANT_Q8_MID, 1, 2);
+    let p_qmid   = bsl_pipe(SHADER_BASALT_QUANT_Q8_MID, SHADER_BASALT_QUANT_Q8_MID_PTX, 1, 2);
     vk_pipe_bind(p_qmid, [b_moe_mid], [b_moe_mq8, b_moe_md]);
-    let p_sh_sw  = vk_pipe_create(SHADER_PUPS_SILU_Q8, 3, 2);
+    let p_sh_sw  = bsl_pipe(SHADER_PUPS_SILU_Q8, SHADER_PUPS_SILU_Q8_PTX, 3, 2);
     vk_pipe_bind(p_sh_sw, [b_sh_g, b_sh_u, bsl_u32_1(1)], [b_sh_q8, b_sh_db]);
-    let p_hc_mix = vk_pipe_create(SHADER_PUPS_HC_MIX_Q8, 2, 3);
+    let p_hc_mix = bsl_pipe(SHADER_PUPS_HC_MIX_Q8, SHADER_PUPS_HC_MIX_Q8_PTX, 2, 3);
     vk_pipe_bind(p_hc_mix, [b_hc_n, b_hc_u], [b_cur, b_cur_q8, b_cur_db]);
     let p_q_hcn  = tensor_pipe_quant_f32_q8();
     vk_pipe_bind(p_q_hcn, [b_hc_n, bsl_u32_2(8192, 0)], [b_hc_nq8, b_hc_ndb]);
     let p_q_hcd  = tensor_pipe_quant_f32_q8();
     vk_pipe_bind(p_q_hcd, [b_hc_d, bsl_u32_2(256, 1)], [b_hc_dq8, b_hc_ddb]);
-    let p_ple_k  = vk_pipe_create(SHADER_PUPS_GEMV_F16, 3, 1);
+    let p_ple_k  = bsl_pipe(SHADER_PUPS_GEMV_F16, SHADER_PUPS_GEMV_F16_PTX, 3, 1);
     vk_pipe_bind(p_ple_k, [b_ple_in, b_ple_k, bsl_u32_4(8192, 2048, 0, 0)], [b_ple_ko]);
-    let p_ple_v  = vk_pipe_create(SHADER_PUPS_GEMV_F16, 3, 1);
+    let p_ple_v  = bsl_pipe(SHADER_PUPS_GEMV_F16, SHADER_PUPS_GEMV_F16_PTX, 3, 1);
     vk_pipe_bind(p_ple_v, [b_ple_in, b_ple_v, bsl_u32_4(2048, 2048, 0, 0)], [b_ple_vo]);
-    let p_ple_st = vk_pipe_create(SHADER_PUPS_PLE_STEP, 6, 2);
+    let p_ple_st = bsl_pipe(SHADER_PUPS_PLE_STEP, SHADER_PUPS_PLE_STEP_PTX, 6, 2);
     vk_pipe_bind(p_ple_st, [b_ple_ko, b_ple_vo, b_ple_nk, b_ple_nq, b_ple_nc, b_ple_cw], [b_res_hc, b_ple_cst]);
 
     vk_cmd_select(0);
@@ -1672,7 +1682,7 @@ fn run_basalt_gpu(
     var pr8_mred: i64 = -1; var pr8_lm: i64 = -1;
 
     // Layer 0 initial HC Attn Norm
-    let p_hn0 = vk_pipe_create(SHADER_PUPS_HC_NORM_Q8, 3, 3);
+    let p_hn0 = bsl_pipe(SHADER_PUPS_HC_NORM_Q8, SHADER_PUPS_HC_NORM_Q8_PTX, 3, 3);
     vk_pipe_bind(p_hn0, [b_res_hc, b_hc_norm, bsl_u32_1(0)], [b_hc_n, b_xn_q8_dummy, b_xn_db_dummy]);
     vk_cmd_dispatch(p_hn0, 4, 1, 1); vk_cmd_barrier();
 
@@ -1683,7 +1693,7 @@ fn run_basalt_gpu(
             vk_cmd_dispatch(p_ple_k, 2048, 1, 1);
             vk_cmd_dispatch(p_ple_v, 512, 1, 1); vk_cmd_barrier();
             vk_cmd_dispatch(p_ple_st, 4, 1, 1); vk_cmd_barrier();
-            let p_hn1 = vk_pipe_create(SHADER_PUPS_HC_NORM_Q8, 3, 3);
+            let p_hn1 = bsl_pipe(SHADER_PUPS_HC_NORM_Q8, SHADER_PUPS_HC_NORM_Q8_PTX, 3, 3);
             vk_pipe_bind(p_hn1, [b_res_hc, b_hc_norm, bsl_u32_1(a_hc * 8192)], [b_hc_n, b_xn_q8_dummy, b_xn_db_dummy]);
             vk_cmd_dispatch(p_hn1, 4, 1, 1); vk_cmd_barrier();
         }
@@ -1691,7 +1701,7 @@ fn run_basalt_gpu(
         // HC Attn: INT8 DP4A down + f16 inject -> (*0.25 + SiLU + Q8) -> INT8 DP4A up -> hc_mix
         let p_ad = tensor_pipe_gemm_i8_dp4a_b1();
         vk_pipe_bind(p_ad, [b_hc_nq8, b_hc_ndb, b_hc_dn_w, b_hc_dn_s, bsl_u32_4(256, 512, a_hc * 256 * 512, a_hc * 256)], [b_hc_d]);
-        let p_ai = vk_pipe_create(SHADER_PUPS_GEMV_F16, 3, 1);
+        let p_ai = bsl_pipe(SHADER_PUPS_GEMV_F16, SHADER_PUPS_GEMV_F16_PTX, 3, 1);
         vk_pipe_bind(p_ai, [b_hc_n, b_hc_inj, bsl_u32_4(4, 8192, a_hc * 4 * 4096, 4)], [b_inj4]);
         let p_au = tensor_pipe_gemm_i8_dp4a_b1();
         vk_pipe_bind(p_au, [b_hc_dq8, b_hc_ddb, b_hc_up_w, b_hc_up_s, bsl_u32_4(8192, 16, a_hc * 8192 * 16, a_hc * 8192)], [b_hc_u]);
@@ -1706,7 +1716,7 @@ fn run_basalt_gpu(
         vk_cmd_dispatch(p_hc_mix, 8, 1, 1); vk_cmd_barrier();
         if df.ok && (l == 20 || l == 24 || l == 28 || l == 32 || l == 36) {
             let tidx = ((l - 20) / 4) as u32;
-            let p_cap = vk_pipe_create(SHADER_QDF2_COPY_TAP_B8, 2, 1);
+            let p_cap = bsl_pipe(SHADER_QDF2_COPY_TAP_B8, SHADER_QDF2_COPY_TAP_B8_PTX, 2, 1);
             vk_pipe_bind(p_cap, [b_cur, bsl_u32_1(tidx)], [df.b_tfeat]);
             vk_cmd_dispatch(p_cap, 8, 1, 1); vk_cmd_barrier();
         }
@@ -1716,11 +1726,11 @@ fn run_basalt_gpu(
             let c_gl = bsl_u32_1(gl);
             let p_qkv = tensor_pipe_gemm_i8_dp4a_b1();
             vk_pipe_bind(p_qkv, [b_cur_q8, b_cur_db, b_gdn_qkv_w, b_gdn_qkv_s, bsl_u32_4(12288, 128, gl * 12288 * 128, gl * 12288)], [b_qkvz]);
-            let p_ba  = vk_pipe_create(SHADER_PUPS_GEMV_F16, 3, 1);
+            let p_ba  = bsl_pipe(SHADER_PUPS_GEMV_F16, SHADER_PUPS_GEMV_F16_PTX, 3, 1);
             vk_pipe_bind(p_ba, [b_cur, b_gdn_ba, bsl_u32_4(64, 2048, gl * 64 * 1024, 0)], [b_ba]);
-            let p_gdn = vk_pipe_create(SHADER_PUPS_GDN_STEP, 5, 4);
+            let p_gdn = bsl_pipe(SHADER_PUPS_GDN_STEP, SHADER_PUPS_GDN_STEP_PTX, 5, 4);
             vk_pipe_bind(p_gdn, [b_qkvz, b_ba, b_gdn_conv, b_gdn_prm, c_gl], [b_gdn_cst, b_gdn_sst, b_mid_q8, b_mid_db]);
-            let p_sh  = vk_pipe_create(SHADER_PUPS_GDN_SHIFT_QK, 2, 1);
+            let p_sh  = bsl_pipe(SHADER_PUPS_GDN_SHIFT_QK, SHADER_PUPS_GDN_SHIFT_QK_PTX, 2, 1);
             vk_pipe_bind(p_sh, [b_qkvz, c_gl], [b_gdn_cst]);
             let p_go  = tensor_pipe_gemm_i8_dp4a_b1();
             vk_pipe_bind(p_go, [b_mid_q8, b_mid_db, b_gdn_out_w, b_gdn_out_s, bsl_u32_4(2048, 256, gl * 2048 * 256, gl * 2048)], [b_blk_out]);
@@ -1740,9 +1750,9 @@ fn run_basalt_gpu(
             let p_av = tensor_pipe_gemm_i8_dp4a_b1();
             vk_pipe_bind(p_av, [b_cur_q8, b_cur_db, b_att_v_w, b_att_v_s, bsl_u32_4(512, 128, al * 512 * 128, al * 512)], [b_att_v]);
             let c_al = bsl_u32_2(al, max_seq as u32);
-            let p_kvw = vk_pipe_create(SHADER_BASALT_QSA_KV_WRITE_F16, 6, 2);
+            let p_kvw = bsl_pipe(SHADER_BASALT_QSA_KV_WRITE_F16, SHADER_BASALT_QSA_KV_WRITE_F16_PTX, 6, 2);
             vk_pipe_bind(p_kvw, [b_att_k, b_att_v, b_att_qkn, b_cossin, b_pos_buf, c_al], [b_k_cache, b_v_cache]);
-            let p_qa = vk_pipe_create(SHADER_BASALT_QSA_ATTN_F16_Q8, 7, 2);
+            let p_qa = bsl_pipe(SHADER_BASALT_QSA_ATTN_F16_Q8, SHADER_BASALT_QSA_ATTN_F16_Q8_PTX, 7, 2);
             vk_pipe_bind(p_qa, [b_att_q, b_att_qkn, b_cossin, b_k_cache, b_v_cache, b_pos_buf, c_al], [b_mid_q8, b_mid_db]);
             let p_ao = tensor_pipe_gemm_i8_dp4a_b1();
             vk_pipe_bind(p_ao, [b_mid_q8, b_mid_db, b_att_o_w, b_att_o_s, bsl_u32_4(2048, 256, al * 2048 * 256, al * 2048)], [b_blk_out]);
@@ -1757,11 +1767,11 @@ fn run_basalt_gpu(
         }
 
         // Fused Attn HC_COMBINE + FFN HC_NORM + Q8_1 -> FFN HC_DOWN/INJ/UP/MIX (INT8 DP4A!)
-        let p_cnf = vk_pipe_create(SHADER_BASALT_HC_COMBINE_NORM, 4, 4);
+        let p_cnf = bsl_pipe(SHADER_BASALT_HC_COMBINE_NORM, SHADER_BASALT_HC_COMBINE_NORM_PTX, 4, 4);
         vk_pipe_bind(p_cnf, [b_blk_out, b_inj4, b_hc_norm, bsl_u32_2(f_hc * 8192, 1)], [b_res_hc, b_hc_n, b_hc_nq8, b_hc_ndb]);
         let p_fd = tensor_pipe_gemm_i8_dp4a_b1();
         vk_pipe_bind(p_fd, [b_hc_nq8, b_hc_ndb, b_hc_dn_w, b_hc_dn_s, bsl_u32_4(256, 512, f_hc * 256 * 512, f_hc * 256)], [b_hc_d]);
-        let p_fi = vk_pipe_create(SHADER_PUPS_GEMV_F16, 3, 1);
+        let p_fi = bsl_pipe(SHADER_PUPS_GEMV_F16, SHADER_PUPS_GEMV_F16_PTX, 3, 1);
         vk_pipe_bind(p_fi, [b_hc_n, b_hc_inj, bsl_u32_4(4, 8192, f_hc * 4 * 4096, 4)], [b_inj4]);
         let p_fu = tensor_pipe_gemm_i8_dp4a_b1();
         vk_pipe_bind(p_fu, [b_hc_dq8, b_hc_ddb, b_hc_up_w, b_hc_up_s, bsl_u32_4(8192, 16, f_hc * 8192 * 16, f_hc * 8192)], [b_hc_u]);
@@ -1774,9 +1784,9 @@ fn run_basalt_gpu(
 
         // Router + Shared Expert (INT8) + 5-Bank NVFP4 MoE (Gate+Up & Down)!
         let lu = l as u32;
-        let p_rt = vk_pipe_create(SHADER_PUPS_GEMV_F16, 3, 1);
+        let p_rt = bsl_pipe(SHADER_PUPS_GEMV_F16, SHADER_PUPS_GEMV_F16_PTX, 3, 1);
         vk_pipe_bind(p_rt, [b_cur, b_router, bsl_u32_4(256, 2048, lu * 256 * 1024, 0)], [b_rt_log]);
-        let p_sg = vk_pipe_create(SHADER_PUPS_GEMV_F16, 3, 1);
+        let p_sg = bsl_pipe(SHADER_PUPS_GEMV_F16, SHADER_PUPS_GEMV_F16_PTX, 3, 1);
         vk_pipe_bind(p_sg, [b_cur, b_sh_gate, bsl_u32_4(1, 2048, lu * 1024, 0)], [b_sh_gt]);
         let p_shg = tensor_pipe_gemm_i8_dp4a_b1();
         vk_pipe_bind(p_shg, [b_cur_q8, b_cur_db, b_sh_g_w, b_sh_g_s, bsl_u32_4(512, 128, lu * 512 * 128, lu * 512)], [b_sh_g]);
@@ -1785,9 +1795,9 @@ fn run_basalt_gpu(
         let p_shd = tensor_pipe_gemm_i8_dp4a_b1();
         vk_pipe_bind(p_shd, [b_sh_q8, b_sh_db, b_sh_d_w, b_sh_d_s, bsl_u32_4(2048, 32, lu * 2048 * 32, lu * 2048)], [b_sh_out]);
 
-        let p_mgu = vk_pipe_create(SHADER_BASALT_MOE_NVFP4_GATE_UP, 13, 1);
+        let p_mgu = bsl_pipe(SHADER_BASALT_MOE_NVFP4_GATE_UP, SHADER_BASALT_MOE_NVFP4_GATE_UP_PTX, 13, 1);
         vk_pipe_bind(p_mgu, [b_cur_q8, b_cur_db, b_top_ids, b_slot_map, b_exp0, b_exp1, b_exp2, b_exp3, b_exp4, b_exp5, b_ue4m3_lut, b_pair_lut, bsl_u32_4(lu, 110593, 36864, 110592)], [b_moe_mid]);
-        let p_mdn = vk_pipe_create(SHADER_BASALT_MOE_NVFP4_DOWN, 16, 1);
+        let p_mdn = bsl_pipe(SHADER_BASALT_MOE_NVFP4_DOWN, SHADER_BASALT_MOE_NVFP4_DOWN_PTX, 16, 1);
         vk_pipe_bind(p_mdn, [b_moe_mq8, b_moe_md, b_top_ids, b_top_w, b_sh_out, b_sh_gt, b_slot_map, b_exp0, b_exp1, b_exp2, b_exp3, b_exp4, b_exp5, b_ue4m3_lut, b_pair_lut, bsl_u32_4(lu, 110593, 73728, 110592)], [b_blk_out]);
         if l == 0 { pr_rt = p_rt; pr_mgu = p_mgu; pr_mdn = p_mdn; pr_sd = p_shd; }
 
@@ -1804,7 +1814,7 @@ fn run_basalt_gpu(
 
         let h_next = ((l + 1) * 2) as u32;
         let do_n: u32 = if l == 0 { 0 } else { 1 };
-        let p_cnn = vk_pipe_create(SHADER_BASALT_HC_COMBINE_NORM, 4, 4);
+        let p_cnn = bsl_pipe(SHADER_BASALT_HC_COMBINE_NORM, SHADER_BASALT_HC_COMBINE_NORM_PTX, 4, 4);
         vk_pipe_bind(p_cnn, [b_blk_out, b_inj4, b_hc_norm, bsl_u32_2(h_next * 8192, do_n)], [b_res_hc, b_hc_n, b_hc_nq8, b_hc_ndb]);
         vk_cmd_dispatch(p_cnn, 4, 1, 1); vk_cmd_barrier();
     }
@@ -1817,9 +1827,9 @@ fn run_basalt_gpu(
     vk_pipe_bind(p_ou, [b_hc_dq8, b_hc_ddb, b_hc_up_w, b_hc_up_s, bsl_u32_4(8192, 16, o_hc * 8192 * 16, o_hc * 8192)], [b_hc_u]);
     let p_lm = tensor_pipe_gemm_i8_dp4a_b1();
     vk_pipe_bind(p_lm, [b_cur_q8, b_cur_db, b_lm_w, b_lm_s, bsl_u32_4(V as u32, 128, 0, 0)], [b_logits]);
-    let p_a1 = vk_pipe_create(SHADER_PUPS_ARGMAX_P1, 2, 2);
+    let p_a1 = bsl_pipe(SHADER_PUPS_ARGMAX_P1, SHADER_PUPS_ARGMAX_P1_PTX, 2, 2);
     vk_pipe_bind(p_a1, [b_logits, bsl_u32_1(V as u32)], [b_pval, b_pidx]);
-    let p_a2 = vk_pipe_create(SHADER_PUPS_ARGMAX_P2, 2, 1);
+    let p_a2 = bsl_pipe(SHADER_PUPS_ARGMAX_P2, SHADER_PUPS_ARGMAX_P2_PTX, 2, 1);
     vk_pipe_bind(p_a2, [b_pval, b_pidx], [b_out_tok]);
 
     vk_cmd_dispatch(p_od, 64, 1, 1); vk_cmd_barrier();
@@ -1863,10 +1873,10 @@ fn run_basalt_gpu(
     var p8_od_g: i64 = -1; var p8_ou_g: i64 = -1; var p8_lm_g: i64 = -1; var p8_a1_g: i64 = -1; var p8_a2_g: i64 = -1;
     var p8_layers: B8LayerPipes[>..] = [];
     if use_spec {
-        b8_res_hc   = vk_buf_create_host(8 * 8192 * 4);
-        b8_ple_in   = vk_buf_create_host(8 * 2048 * 4);
-        b8_ver_toks = vk_buf_create_host(8 * 4);
-        b8_n_acc    = vk_buf_create_host(4);
+        b8_res_hc   = vk_buf_create(8 * 8192 * 4);
+        b8_ple_in   = vk_buf_create(8 * 2048 * 4);
+        b8_ver_toks = vk_buf_create(8 * 4);
+        b8_n_acc    = vk_buf_create(4);
 
         let b8_hc_n     = vk_buf_create(8 * 8192 * 4);
         let b8_hc_nq8   = vk_buf_create(8 * 2048 * 4);
@@ -1888,11 +1898,18 @@ fn run_basalt_gpu(
         b8_top_ids      = if use_b8_hybrid { vk_buf_create_host(8 * 8 * 4) } else { vk_buf_create(8 * 8 * 4) };
         b8_top_w        = if use_b8_hybrid { vk_buf_create_host(8 * 8 * 4) } else { vk_buf_create(8 * 8 * 4) };
         let b8_moe_mid  = vk_buf_create(8 * 8 * 512 * 4);
+        let b8_moe_gu_out = vk_buf_create(2 * 64 * 512 * 4);
+        let use_fp4_q4 = vk_cuda_cc() >= 120;
+        var p8_msw: i64 = -1;
+        if use_fp4_q4 {
+            p8_msw = vk_pipe_create(SHADER_BASALT_MOE_FP4_SWIGLU_B8_PTX, 1, 1);
+            vk_pipe_bind(p8_msw, [b8_moe_gu_out], [b8_moe_mid]);
+        }
         let b8_plan_eid = vk_buf_create(64 * 4);
         let b8_plan_cnt = vk_buf_create(64 * 4);
         let b8_plan_ts  = vk_buf_create(64 * 8 * 4);
         let b8_plan_n   = vk_buf_create(4);
-        b8_all_top      = vk_buf_create_host(L * 64 * 4);
+        b8_all_top      = vk_buf_create(L * 64 * 4);
         b8_dn_tmp       = if use_b8_hybrid { vk_buf_create_host(64 * 2048 * 4) } else { vk_buf_create(64 * 2048 * 4) };
         let b8_sh_q8    = vk_buf_create(8 * 128 * 4);
         let b8_sh_db    = vk_buf_create(8 * 64 * 4);
@@ -1910,29 +1927,29 @@ fn run_basalt_gpu(
         let b8_pval     = vk_buf_create(8 * 64 * 4);
         let b8_pidx     = vk_buf_create(8 * 64 * 4);
 
-        let b_rd_cfg    = vk_buf_create_host(8);
+        let b_rd_cfg    = vk_buf_create(8);
         vk_upload_f32(b_rd_cfg, [route_prior, route_tail_skip]);
         let p8_q_hcn  = tensor_pipe_quant_f32_q8();
         vk_pipe_bind(p8_q_hcn, [b8_hc_n, bsl_u32_2(8192, 0)], [b8_hc_nq8, b8_hc_ndb]);
-        let p8_ple_k  = vk_pipe_create(SHADER_PUPS_GEMM_F16_B8, 3, 1);
+        let p8_ple_k  = bsl_pipe(SHADER_PUPS_GEMM_F16_B8, SHADER_PUPS_GEMM_F16_B8_PTX, 3, 1);
         vk_pipe_bind(p8_ple_k, [b8_ple_in, b_ple_k, bsl_u32_5(8192, 2048, 0, 1, 8192)], [b8_ple_ko]);
-        let p8_ple_v  = vk_pipe_create(SHADER_PUPS_GEMM_F16_B8, 3, 1);
+        let p8_ple_v  = bsl_pipe(SHADER_PUPS_GEMM_F16_B8, SHADER_PUPS_GEMM_F16_B8_PTX, 3, 1);
         vk_pipe_bind(p8_ple_v, [b8_ple_in, b_ple_v, bsl_u32_5(2048, 2048, 0, 1, 2048)], [b8_ple_vo]);
-        let p8_ple_st = vk_pipe_create(SHADER_PUPS_PLE_VERIFY_B8, 7, 2);
+        let p8_ple_st = bsl_pipe(SHADER_PUPS_PLE_VERIFY_B8, SHADER_PUPS_PLE_VERIFY_B8_PTX, 7, 2);
         vk_pipe_bind(p8_ple_st, [b8_ple_ko, b8_ple_vo, b_ple_nk, b_ple_nq, b_ple_nc, b_ple_cw, b_ple_cst], [b8_res_hc, b8_ple_gn]);
         let is_apple = goose_is_apple() != 0;
         let p8_lm = tensor_pipe_gemm_i8_b8_coop();
         vk_pipe_bind(p8_lm, [b8_cur, b_lm_w, b_lm_s, bsl_u32_4(V as u32, 2048, 0, 0)], [b8_logits]);
         pr8_lm = p8_lm;
-        let p8_a1 = vk_pipe_create(SHADER_PUPS_ARGMAX_P1_B8, 2, 2);
+        let p8_a1 = bsl_pipe(SHADER_PUPS_ARGMAX_P1_B8, SHADER_PUPS_ARGMAX_P1_B8_PTX, 2, 2);
         vk_pipe_bind(p8_a1, [b8_logits, bsl_u32_1(V as u32)], [b8_pval, b8_pidx]);
-        let p8_a2 = vk_pipe_create(SHADER_PUPS_ARGMAX_P2_B8, 2, 1);
+        let p8_a2 = bsl_pipe(SHADER_PUPS_ARGMAX_P2_B8, SHADER_PUPS_ARGMAX_P2_B8_PTX, 2, 1);
         vk_pipe_bind(p8_a2, [b8_pval, b8_pidx], [b8_ver_toks]);
 
         vk_cmd_select(3);
         vk_cmd_begin_reusable();
         gdn_idx = 0; att_idx = 0;
-        let p8_hn0 = vk_pipe_create(SHADER_PUPS_HC_NORM_B8, 3, 1);
+        let p8_hn0 = bsl_pipe(SHADER_PUPS_HC_NORM_B8, SHADER_PUPS_HC_NORM_B8_PTX, 3, 1);
         vk_pipe_bind(p8_hn0, [b8_res_hc, b_hc_norm, bsl_u32_1(0)], [b8_hc_n]);
         p8_hn0_g = p8_hn0; p8_q_hcn_g = p8_q_hcn; p8_ple_k_g = p8_ple_k; p8_ple_v_g = p8_ple_v; p8_ple_st_g = p8_ple_st;
         p8_lm_g = p8_lm; p8_a1_g = p8_a1; p8_a2_g = p8_a2;
@@ -1949,16 +1966,16 @@ fn run_basalt_gpu(
                 vk_cmd_dispatch(p8_ple_k, 2048, 1, 1);
                 vk_cmd_dispatch(p8_ple_v, 512, 1, 1); vk_cmd_barrier();
                 vk_cmd_dispatch(p8_ple_st, 4, 1, 1); vk_cmd_barrier();
-                let p8_hn1 = vk_pipe_create(SHADER_PUPS_HC_NORM_B8, 3, 1);
+                let p8_hn1 = bsl_pipe(SHADER_PUPS_HC_NORM_B8, SHADER_PUPS_HC_NORM_B8_PTX, 3, 1);
                 vk_pipe_bind(p8_hn1, [b8_res_hc, b_hc_norm, bsl_u32_1(a_hc * 8192)], [b8_hc_n]);
                 p8_hn1_l = p8_hn1;
                 vk_cmd_dispatch(p8_hn1, 4, 8, 1); vk_cmd_barrier();
             }
-            let p8_ad = vk_pipe_create(SHADER_BASALT_GEMM_I8_B8_SILU25, 5, 1);
+            let p8_ad = bsl_pipe(SHADER_BASALT_GEMM_I8_B8_SILU25, SHADER_BASALT_GEMM_I8_B8_SILU25_PTX, 5, 1);
             vk_pipe_bind(p8_ad, [b8_hc_nq8, b8_hc_ndb, b_hc_dn_w, b_hc_dn_s, bsl_u32_4(256, 512, a_hc * 256 * 512, a_hc * 256)], [b8_hc_ds]);
             let p8_ai = tensor_pipe_gemm_f16_wide();
             vk_pipe_bind(p8_ai, [b8_hc_n, b_hc_inj, bsl_u32_4(4, 8192, a_hc * 4 * 1024, 4)], [b8_inj4]);
-            let p8_au = vk_pipe_create(SHADER_BASALT_HC_UP_MIX_Q8_B8_COOP, 5, 3);
+            let p8_au = bsl_pipe(SHADER_BASALT_HC_UP_MIX_Q8_B8_COOP, SHADER_BASALT_HC_UP_MIX_Q8_B8_COOP_PTX, 5, 3);
             vk_pipe_bind(p8_au, [b8_hc_ds, b_hc_up_w, b_hc_up_s, b8_hc_n, bsl_u32_2(a_hc * 8192 * 16, a_hc * 8192)], [b8_cur, b8_cur_q8, b8_cur_db]);
             if l == 0 { pr8_hd = p8_ad; pr8_hu = p8_au; }
             if l == 0 || l == 1 {
@@ -1969,7 +1986,7 @@ fn run_basalt_gpu(
             vk_cmd_dispatch(p8_au, 128, 1, 1); vk_cmd_barrier();
             if df.ok && (l == 20 || l == 24 || l == 28 || l == 32 || l == 36) {
                 let tidx = ((l - 20) / 4) as u32;
-                let p8_cap = vk_pipe_create(SHADER_QDF2_COPY_TAP_B8, 2, 1);
+                let p8_cap = bsl_pipe(SHADER_QDF2_COPY_TAP_B8, SHADER_QDF2_COPY_TAP_B8_PTX, 2, 1);
                 vk_pipe_bind(p8_cap, [b8_cur, bsl_u32_1(tidx)], [df.b_tfeat]);
                 p8_cap_l = p8_cap;
                 vk_cmd_dispatch(p8_cap, 8, 8, 1);
@@ -1981,13 +1998,13 @@ fn run_basalt_gpu(
                 let c_gl = bsl_u32_1(gl);
                 let p8_qkv = tensor_pipe_gemm_i8_b8_coop();
                 vk_pipe_bind(p8_qkv, [b8_cur, b_gdn_qkv_w, b_gdn_qkv_s, bsl_u32_4(12288, 2048, gl * 12288 * 128, gl * 12288)], [b8_qkvz]);
-                let p8_ba  = vk_pipe_create(SHADER_PUPS_GEMM_F16_B8, 3, 1);
+                let p8_ba  = bsl_pipe(SHADER_PUPS_GEMM_F16_B8, SHADER_PUPS_GEMM_F16_B8_PTX, 3, 1);
                 vk_pipe_bind(p8_ba, [b8_cur, b_gdn_ba, bsl_u32_5(64, 2048, gl * 64 * 1024, 1, 64)], [b8_ba]);
-                let p8_sc  = vk_pipe_create(SHADER_PUPS_GDN_SAVE_CONV_B8, 2, 1);
+                let p8_sc  = bsl_pipe(SHADER_PUPS_GDN_SAVE_CONV_B8, SHADER_PUPS_GDN_SAVE_CONV_B8_PTX, 2, 1);
                 vk_pipe_bind(p8_sc, [b8_qkvz, c_gl], [b8_qkv_hist]);
-                let p8_gdn = vk_pipe_create(SHADER_PUPS_GDN_VERIFY_B8, 7, 4);
+                let p8_gdn = bsl_pipe(SHADER_PUPS_GDN_VERIFY_B8, SHADER_PUPS_GDN_VERIFY_B8_PTX, 7, 4);
                 vk_pipe_bind(p8_gdn, [b8_qkvz, b8_ba, b_gdn_conv, b_gdn_prm, b_gdn_cst, b_gdn_sst, c_gl], [b8_ssm_work, b8_k_hist, b8_del_hist, b8_dec_hist]);
-                let p8_gnm = vk_pipe_create(SHADER_PUPS_GDN_NORM_Q8_B8, 4, 2);
+                let p8_gnm = bsl_pipe(SHADER_PUPS_GDN_NORM_Q8_B8, SHADER_PUPS_GDN_NORM_Q8_B8_PTX, 4, 2);
                 vk_pipe_bind(p8_gnm, [b8_ssm_work, b8_qkvz, b_gdn_prm, c_gl], [b8_mid_q8, b8_mid_db]);
                 let p8_go  = tensor_pipe_gemm_i8_dp4a_b8();
                 vk_pipe_bind(p8_go, [b8_mid_q8, b8_mid_db, b_gdn_out_w, b_gdn_out_s, bsl_u32_4(2048, 256, gl * 2048 * 256, gl * 2048)], [b8_blk_out]);
@@ -2009,9 +2026,9 @@ fn run_basalt_gpu(
                 vk_pipe_bind(p8_ak, [b8_cur_q8, b8_cur_db, b_att_k_w, b_att_k_s, bsl_u32_4(512, 128, al * 512 * 128, al * 512)], [b8_att_k]);
                 let p8_av = tensor_pipe_gemm_i8_dp4a_b8();
                 vk_pipe_bind(p8_av, [b8_cur_q8, b8_cur_db, b_att_v_w, b_att_v_s, bsl_u32_4(512, 128, al * 512 * 128, al * 512)], [b8_att_v]);
-                let p8_kvw = vk_pipe_create(SHADER_BASALT_QSA_KV_WRITE_F16, 6, 2);
+                let p8_kvw = bsl_pipe(SHADER_BASALT_QSA_KV_WRITE_F16, SHADER_BASALT_QSA_KV_WRITE_F16_PTX, 6, 2);
                 vk_pipe_bind(p8_kvw, [b8_att_k, b8_att_v, b_att_qkn, b_cossin, b_pos_buf, c_al], [b_k_cache, b_v_cache]);
-                let p8_qa  = vk_pipe_create(SHADER_BASALT_QSA_ATTN_F16_Q8, 7, 2);
+                let p8_qa  = bsl_pipe(SHADER_BASALT_QSA_ATTN_F16_Q8, SHADER_BASALT_QSA_ATTN_F16_Q8_PTX, 7, 2);
                 vk_pipe_bind(p8_qa, [b8_att_q, b_att_qkn, b_cossin, b_k_cache, b_v_cache, b_pos_buf, c_al], [b8_mid_q8, b8_mid_db]);
                 let p8_ao  = tensor_pipe_gemm_i8_dp4a_b8();
                 vk_pipe_bind(p8_ao, [b8_mid_q8, b8_mid_db, b_att_o_w, b_att_o_s, bsl_u32_4(2048, 256, al * 2048 * 256, al * 2048)], [b8_blk_out]);
@@ -2026,14 +2043,14 @@ fn run_basalt_gpu(
                 att_idx = att_idx + 1;
             }
 
-            let p8_cnf = vk_pipe_create(SHADER_BASALT_HC_COMBINE_NORM, 4, 4);
+            let p8_cnf = bsl_pipe(SHADER_BASALT_HC_COMBINE_NORM, SHADER_BASALT_HC_COMBINE_NORM_PTX, 4, 4);
             vk_pipe_bind(p8_cnf, [b8_blk_out, b8_inj4, b_hc_norm, bsl_u32_2(f_hc * 8192, 1)], [b8_res_hc, b8_hc_n, b8_hc_nq8, b8_hc_ndb]);
             if l == 0 { pr8_cnf = p8_cnf; }
-            let p8_fd = vk_pipe_create(SHADER_BASALT_GEMM_I8_B8_SILU25, 5, 1);
+            let p8_fd = bsl_pipe(SHADER_BASALT_GEMM_I8_B8_SILU25, SHADER_BASALT_GEMM_I8_B8_SILU25_PTX, 5, 1);
             vk_pipe_bind(p8_fd, [b8_hc_nq8, b8_hc_ndb, b_hc_dn_w, b_hc_dn_s, bsl_u32_4(256, 512, f_hc * 256 * 512, f_hc * 256)], [b8_hc_ds]);
             let p8_fi = tensor_pipe_gemm_f16_wide();
             vk_pipe_bind(p8_fi, [b8_hc_n, b_hc_inj, bsl_u32_4(4, 8192, f_hc * 4 * 1024, 4)], [b8_inj4]);
-            let p8_fu = vk_pipe_create(SHADER_BASALT_HC_UP_MIX_Q8_B8_COOP, 5, 3);
+            let p8_fu = bsl_pipe(SHADER_BASALT_HC_UP_MIX_Q8_B8_COOP, SHADER_BASALT_HC_UP_MIX_Q8_B8_COOP_PTX, 5, 3);
             vk_pipe_bind(p8_fu, [b8_hc_ds, b_hc_up_w, b_hc_up_s, b8_hc_n, bsl_u32_2(f_hc * 8192 * 16, f_hc * 8192)], [b8_cur, b8_cur_q8, b8_cur_db]);
             vk_cmd_dispatch(p8_cnf, 4, 8, 1); vk_cmd_barrier();
             vk_cmd_dispatch(p8_fd, 256, 1, 1);
@@ -2041,19 +2058,19 @@ fn run_basalt_gpu(
             vk_cmd_dispatch(p8_fu, 128, 1, 1); vk_cmd_barrier();
 
             let lu = l as u32;
-            let p8_rt  = vk_pipe_create(SHADER_BASALT_GEMM_F16_B8_SK4, 3, 1);
+            let p8_rt  = bsl_pipe(SHADER_BASALT_GEMM_F16_B8_SK4, SHADER_BASALT_GEMM_F16_B8_SK4_PTX, 3, 1);
             vk_pipe_bind(p8_rt, [b8_cur, b_router, bsl_u32_3(256, 2048, lu * 256 * 256)], [b8_rt_log]);
             let p8_sg  = tensor_pipe_gemm_f16_wide();
             vk_pipe_bind(p8_sg, [b8_cur, b_sh_gate, bsl_u32_4(1, 2048, lu * 256, 1)], [b8_sh_gt]);
-            let p8_shgu = vk_pipe_create(SHADER_BASALT_SH_GATE_UP_Q8_B8, 7, 2);
+            let p8_shgu = bsl_pipe(SHADER_BASALT_SH_GATE_UP_Q8_B8, SHADER_BASALT_SH_GATE_UP_Q8_B8_PTX, 7, 2);
             vk_pipe_bind(p8_shgu, [b8_cur_q8, b8_cur_db, b_sh_g_w, b_sh_g_s, b_sh_u_w, b_sh_u_s, bsl_u32_4(512, 128, lu * 512 * 128, lu * 512)], [b8_sh_q8, b8_sh_db]);
             let p8_shd = tensor_pipe_gemm_i8_dp4a_b8();
             vk_pipe_bind(p8_shd, [b8_sh_q8, b8_sh_db, b_sh_d_w, b_sh_d_s, bsl_u32_4(2048, 32, lu * 2048 * 32, lu * 2048)], [b8_sh_out]);
-            let p8_rt_plan = vk_pipe_create(SHADER_BASALT_ROUTER_TOP8_PLAN_B8, 4, 7);
+            let p8_rt_plan = bsl_pipe(SHADER_BASALT_ROUTER_TOP8_PLAN_B8, SHADER_BASALT_ROUTER_TOP8_PLAN_B8_PTX, 4, 7);
             vk_pipe_bind(p8_rt_plan, [b8_rt_log, b_slot_map, b_rd_cfg, bsl_u32_2(lu, if use_b8_hybrid { b8_cpu_max_t as u32 } else { 0 })], [b8_top_ids, b8_top_w, b8_plan_eid, b8_plan_cnt, b8_plan_ts, b8_plan_n, b8_all_top]);
-            let p8_mgu = vk_pipe_create(SHADER_BASALT_MOE_NVFP4_GATE_UP_F32_B8, 14, 1);
-            vk_pipe_bind(p8_mgu, [b8_cur, b8_plan_eid, b8_plan_cnt, b8_plan_ts, b8_plan_n, b_slot_map, b_exp0, b_exp1, b_exp2, b_exp3, b_exp4, b_exp5, b_ue4m3_lut, bsl_u32_4(lu, 110593, 36864, 110592)], [b8_moe_mid]);
-            let p8_mdn = vk_pipe_create(SHADER_BASALT_MOE_NVFP4_DOWN_F32_B8, 15, 1);
+            let p8_mgu = if use_fp4_q4 { vk_pipe_create(SHADER_BASALT_MOE_FP4_GU_B8_PTX, 14, 1) } else { bsl_pipe(SHADER_BASALT_MOE_NVFP4_GATE_UP_F32_B8, SHADER_BASALT_MOE_NVFP4_GATE_UP_F32_B8_PTX, 14, 1) };
+            vk_pipe_bind(p8_mgu, [b8_cur, b8_plan_eid, b8_plan_cnt, b8_plan_ts, b8_plan_n, b_slot_map, b_exp0, b_exp1, b_exp2, b_exp3, b_exp4, b_exp5, b_ue4m3_lut, bsl_u32_4(lu, 110593, 36864, 110592)], [if use_fp4_q4 { b8_moe_gu_out } else { b8_moe_mid }]);
+            let p8_mdn = if use_fp4_q4 { vk_pipe_create(SHADER_BASALT_MOE_FP4_DN_B8_PTX, 15, 1) } else { bsl_pipe(SHADER_BASALT_MOE_NVFP4_DOWN_F32_B8, SHADER_BASALT_MOE_NVFP4_DOWN_F32_B8_PTX, 15, 1) };
             vk_pipe_bind(p8_mdn, [b8_moe_mid, b8_top_w, b8_plan_eid, b8_plan_cnt, b8_plan_ts, b8_plan_n, b_slot_map, b_exp0, b_exp1, b_exp2, b_exp3, b_exp4, b_exp5, b_ue4m3_lut, bsl_u32_4(lu, 110593, 73728, 110592)], [b8_dn_tmp]);
             if l == 39 { pr8_rt = p8_rt; pr8_shg = p8_shgu; pr8_mgu = p8_mgu; pr8_mdn = p8_mdn; pr8_sd = p8_shd; }
 
@@ -2062,12 +2079,18 @@ fn run_basalt_gpu(
             vk_cmd_dispatch(p8_shgu, 32, 1, 1); vk_cmd_barrier();
             vk_cmd_dispatch(p8_rt_plan, 1, 1, 1);
             vk_cmd_dispatch(p8_shd, 512, 1, 1); vk_cmd_barrier();
-            vk_cmd_dispatch(p8_mgu, 64, 64, 1); vk_cmd_barrier();
-            vk_cmd_dispatch(p8_mdn, 64, 64, 1); vk_cmd_barrier();
+            if use_fp4_q4 {
+                vk_cmd_dispatch(p8_mgu, 128, 64, 2); vk_cmd_barrier();
+                vk_cmd_dispatch(p8_msw, 2, 64, 1); vk_cmd_barrier();
+                vk_cmd_dispatch(p8_mdn, 256, 64, 1); vk_cmd_barrier();
+            } else {
+                vk_cmd_dispatch(p8_mgu, 64, 64, 1); vk_cmd_barrier();
+                vk_cmd_dispatch(p8_mdn, 64, 64, 1); vk_cmd_barrier();
+            }
 
             let h_next = ((l + 1) * 2) as u32;
             let do_n: u32 = if l == 0 { 0 } else { 1 };
-            let p8_cnn = vk_pipe_create(SHADER_BASALT_HC_COMBINE_NORM_MOE_B8, 7, 4);
+            let p8_cnn = bsl_pipe(SHADER_BASALT_HC_COMBINE_NORM_MOE_B8, SHADER_BASALT_HC_COMBINE_NORM_MOE_B8_PTX, 7, 4);
             vk_pipe_bind(p8_cnn, [b8_dn_tmp, b8_top_ids, b8_sh_out, b8_sh_gt, b8_inj4, b_hc_norm, bsl_u32_2(h_next * 8192, do_n)], [b8_res_hc, b8_hc_n, b8_hc_nq8, b8_hc_ndb]);
             if l == 39 { pr8_mred = p8_cnn; }
             p8_layers.push(B8LayerPipes {
@@ -2079,9 +2102,9 @@ fn run_basalt_gpu(
             });
             vk_cmd_dispatch(p8_cnn, 4, 8, 1); vk_cmd_barrier();
         }
-        let p8_od = vk_pipe_create(SHADER_BASALT_GEMM_I8_B8_SILU25, 5, 1);
+        let p8_od = bsl_pipe(SHADER_BASALT_GEMM_I8_B8_SILU25, SHADER_BASALT_GEMM_I8_B8_SILU25_PTX, 5, 1);
         vk_pipe_bind(p8_od, [b8_hc_nq8, b8_hc_ndb, b_hc_dn_w, b_hc_dn_s, bsl_u32_4(256, 512, o_hc * 256 * 512, o_hc * 256)], [b8_hc_ds]);
-        let p8_ou = vk_pipe_create(SHADER_BASALT_HC_UP_MIX_Q8_B8_COOP, 5, 3);
+        let p8_ou = bsl_pipe(SHADER_BASALT_HC_UP_MIX_Q8_B8_COOP, SHADER_BASALT_HC_UP_MIX_Q8_B8_COOP_PTX, 5, 3);
         vk_pipe_bind(p8_ou, [b8_hc_ds, b_hc_up_w, b_hc_up_s, b8_hc_n, bsl_u32_2(o_hc * 8192 * 16, o_hc * 8192)], [b8_cur, b8_cur_q8, b8_cur_db]);
         p8_od_g = p8_od; p8_ou_g = p8_ou;
         vk_cmd_dispatch(p8_od, 256, 1, 1); vk_cmd_barrier();
@@ -2092,11 +2115,11 @@ fn run_basalt_gpu(
         vk_cmd_end();
 
         // Slot 4: 1-Pass Exact GDN SSM + Conv + PLE Commit!
-        let p_c_ssm = vk_pipe_create(SHADER_PUPS_GDN_COMMIT_SSM, 4, 1);
+        let p_c_ssm = bsl_pipe(SHADER_PUPS_GDN_COMMIT_SSM, SHADER_PUPS_GDN_COMMIT_SSM_PTX, 4, 1);
         vk_pipe_bind(p_c_ssm, [b8_k_hist, b8_del_hist, b8_dec_hist, b8_n_acc], [b_gdn_sst]);
-        let p_c_cnv = vk_pipe_create(SHADER_PUPS_GDN_COMMIT_CONV, 2, 1);
+        let p_c_cnv = bsl_pipe(SHADER_PUPS_GDN_COMMIT_CONV, SHADER_PUPS_GDN_COMMIT_CONV_PTX, 2, 1);
         vk_pipe_bind(p_c_cnv, [b8_qkv_hist, b8_n_acc], [b_gdn_cst]);
-        let p_c_ple = vk_pipe_create(SHADER_PUPS_PLE_COMMIT, 2, 1);
+        let p_c_ple = bsl_pipe(SHADER_PUPS_PLE_COMMIT, SHADER_PUPS_PLE_COMMIT_PTX, 2, 1);
         vk_pipe_bind(p_c_ple, [b8_ple_gn, b8_n_acc], [b_ple_cst]);
         vk_cmd_select(4);
         vk_cmd_begin_reusable();
@@ -2108,7 +2131,7 @@ fn run_basalt_gpu(
         // Slot 6: Zero-Copy GPU Adaptive VRAM <-> Host Expert Swapper!
         b_swap_list = vk_buf_create_host(64 * 4 * 4);
         b_swap_n    = vk_buf_create_host(4);
-        let p_swap = vk_pipe_create(SHADER_BASALT_SWAP_EXPERTS, 2, 6);
+        let p_swap = bsl_pipe(SHADER_BASALT_SWAP_EXPERTS, SHADER_BASALT_SWAP_EXPERTS_PTX, 2, 6);
         vk_pipe_bind(p_swap, [b_swap_list, b_swap_n], [b_exp0, b_exp1, b_exp2, b_exp3, b_exp4, b_exp5]);
         vk_cmd_select(6);
         vk_cmd_begin_reusable();
@@ -2185,11 +2208,11 @@ fn run_basalt_gpu(
             vk_pipe_bind(p64_ple_k, [b64_ple_in, b_ple_k, bsl_u32_4(pfBu, 8192, 2048, 0)], [b64_ple_ko]);
             let p64_ple_v = tensor_pipe_gemm_f16_coop();
             vk_pipe_bind(p64_ple_v, [b64_ple_in, b_ple_v, bsl_u32_4(pfBu, 2048, 2048, 0)], [b64_ple_vo]);
-            let p64_ple_gn = vk_pipe_create(SHADER_BASALT_PLE_GN_B64, 6, 2);
+            let p64_ple_gn = bsl_pipe(SHADER_BASALT_PLE_GN_B64, SHADER_BASALT_PLE_GN_B64_PTX, 6, 2);
             vk_pipe_bind(p64_ple_gn, [b64_ple_ko, b64_ple_vo, b_ple_nk, b_ple_nq, b_ple_nc, b_pos_buf], [b64_res_hc, b64_ple_gn]);
-            let p64_ple_conv = vk_pipe_create(SHADER_BASALT_PLE_CONV_B64, 4, 1);
+            let p64_ple_conv = bsl_pipe(SHADER_BASALT_PLE_CONV_B64, SHADER_BASALT_PLE_CONV_B64_PTX, 4, 1);
             vk_pipe_bind(p64_ple_conv, [b64_ple_gn, b_ple_cst, b_ple_cw, b_pos_buf], [b64_res_hc]);
-            let p64_ple_cmt = vk_pipe_create(SHADER_BASALT_PLE_COMMIT_B64, 2, 1);
+            let p64_ple_cmt = bsl_pipe(SHADER_BASALT_PLE_COMMIT_B64, SHADER_BASALT_PLE_COMMIT_B64_PTX, 2, 1);
             vk_pipe_bind(p64_ple_cmt, [b64_ple_gn, b_pos_buf], [b_ple_cst]);
 
             // Slot 5 (during prefill): 1-submit B<=512 CoopMat DFlash-2 KV inject (aliases idle b64_hc_n/att_q/att_k/v!)
@@ -2208,16 +2231,16 @@ fn run_basalt_gpu(
             gdn_idx = 0; att_idx = 0;
             if use_hybrid_pf {
                 // Ping-pong 1-bank DMA CoopMat pipeline pairs (zero bank branches, reads b_exp_dma directly!)
-                p64_mgu_dma0 = vk_pipe_create(SHADER_BASALT_MOE_NVFP4_GATE_UP_DMA1, 8, 1);
+                p64_mgu_dma0 = bsl_pipe(SHADER_BASALT_MOE_NVFP4_GATE_UP_DMA1, SHADER_BASALT_MOE_NVFP4_GATE_UP_DMA1_PTX, 8, 1);
                 vk_pipe_bind(p64_mgu_dma0, [b64_cur, b64_dma_eid0, b64_dma_cnt0, b64_dma_ts0, b64_dma_n0, b64_dma_smap0, b_exp_dma, bsl_u32_4(0, 110593, 36864, 110592)], [b64_moe_mid]);
-                p64_mdn_dma0 = vk_pipe_create(SHADER_BASALT_MOE_NVFP4_DOWN_DMA1, 9, 1);
+                p64_mdn_dma0 = bsl_pipe(SHADER_BASALT_MOE_NVFP4_DOWN_DMA1, SHADER_BASALT_MOE_NVFP4_DOWN_DMA1_PTX, 9, 1);
                 vk_pipe_bind(p64_mdn_dma0, [b64_moe_mid, b64_top_w, b64_dma_eid0, b64_dma_cnt0, b64_dma_ts0, b64_dma_n0, b64_dma_smap0, b_exp_dma, bsl_u32_4(0, 110593, 73728, 110592)], [b64_dn_tmp]);
-                p64_mgu_dma1 = vk_pipe_create(SHADER_BASALT_MOE_NVFP4_GATE_UP_DMA1, 8, 1);
+                p64_mgu_dma1 = bsl_pipe(SHADER_BASALT_MOE_NVFP4_GATE_UP_DMA1, SHADER_BASALT_MOE_NVFP4_GATE_UP_DMA1_PTX, 8, 1);
                 vk_pipe_bind(p64_mgu_dma1, [b64_cur, b64_dma_eid1, b64_dma_cnt1, b64_dma_ts1, b64_dma_n1, b64_dma_smap1, b_exp_dma, bsl_u32_4(0, 110593, 36864, 110592)], [b64_moe_mid]);
-                p64_mdn_dma1 = vk_pipe_create(SHADER_BASALT_MOE_NVFP4_DOWN_DMA1, 9, 1);
+                p64_mdn_dma1 = bsl_pipe(SHADER_BASALT_MOE_NVFP4_DOWN_DMA1, SHADER_BASALT_MOE_NVFP4_DOWN_DMA1_PTX, 9, 1);
                 vk_pipe_bind(p64_mdn_dma1, [b64_moe_mid, b64_top_w, b64_dma_eid1, b64_dma_cnt1, b64_dma_ts1, b64_dma_n1, b64_dma_smap1, b_exp_dma, bsl_u32_4(0, 110593, 73728, 110592)], [b64_dn_tmp]);
             }
-            let p64_emb_hn0 = vk_pipe_create(SHADER_BASALT_EMB_TO_HC_NORM_B64, 3, 2);
+            let p64_emb_hn0 = bsl_pipe(SHADER_BASALT_EMB_TO_HC_NORM_B64, SHADER_BASALT_EMB_TO_HC_NORM_B64_PTX, 3, 2);
             vk_pipe_bind(p64_emb_hn0, [b64_cur, b_hc_norm, b_pos_buf], [b64_res_hc, b64_hc_n]);
             if !use_hybrid_pf {
                 vk_cmd_select(7);
@@ -2250,16 +2273,16 @@ fn run_basalt_gpu(
                     vk_cmd_dispatch(p64_ple_v, 32, pfM, 1); vk_cmd_barrier();
                     vk_cmd_dispatch(p64_ple_gn, 4, pfBu, 1); vk_cmd_barrier();
                     vk_cmd_dispatch(p64_ple_conv, 32, pfBu, 1); vk_cmd_barrier();
-                    let p64_hn1 = vk_pipe_create(SHADER_PUPS_HC_NORM_B8, 3, 1);
+                    let p64_hn1 = bsl_pipe(SHADER_PUPS_HC_NORM_B8, SHADER_PUPS_HC_NORM_B8_PTX, 3, 1);
                     vk_pipe_bind(p64_hn1, [b64_res_hc, b_hc_norm, bsl_u32_1(a_hc * 8192)], [b64_hc_n]);
                     vk_cmd_dispatch(p64_ple_cmt, 32, 1, 1);
                     vk_cmd_dispatch(p64_hn1, 4, pfBu, 1); vk_cmd_barrier();
                 }
-                let p64_ad = vk_pipe_create(SHADER_BASALT_GEMM_I8_COOP_M32N32_SILU25, 5, 1);
+                let p64_ad = bsl_pipe(SHADER_BASALT_GEMM_I8_COOP_M32N32_SILU25, SHADER_BASALT_GEMM_I8_COOP_M32N32_SILU25_PTX, 5, 1);
                 vk_pipe_bind(p64_ad, [b64_hc_n, b_hc_dn_w, b_hc_dn_s, b_pos_buf, bsl_u32_5(pfBu, 256, 8192, a_hc * 256 * 512, a_hc * 256)], [b64_hc_ds]);
-                let p64_ai = vk_pipe_create(SHADER_BASALT_GEMM_F16_N4_TOK, 4, 1);
+                let p64_ai = bsl_pipe(SHADER_BASALT_GEMM_F16_N4_TOK, SHADER_BASALT_GEMM_F16_N4_TOK_PTX, 4, 1);
                 vk_pipe_bind(p64_ai, [b64_hc_n, b_hc_inj, b_pos_buf, bsl_u32_4(4, 8192, a_hc * 4 * 1024, 4)], [b64_inj4]);
-                let p64_au = vk_pipe_create(SHADER_BASALT_HC_UP_MIX_COOP, 6, 1);
+                let p64_au = bsl_pipe(SHADER_BASALT_HC_UP_MIX_COOP, SHADER_BASALT_HC_UP_MIX_COOP_PTX, 6, 1);
                 vk_pipe_bind(p64_au, [b64_hc_ds, b_hc_up_w, b_hc_up_s, b64_hc_n, b_pos_buf, bsl_u32_2(a_hc * 8192 * 16, a_hc * 8192)], [b64_cur]);
                 vk_cmd_dispatch(p64_ai, 1, pfBu, 1);
                 vk_cmd_dispatch(p64_ad, 8, pfM * 2, 1); vk_cmd_barrier();
@@ -2268,7 +2291,7 @@ fn run_basalt_gpu(
 
                 if df.ok && (l == 20 || l == 24 || l == 28 || l == 32 || l == 36) {
                     let tidx = ((l - 20) / 4) as u32;
-                    let p64_cap = vk_pipe_create(SHADER_QDF2_COPY_TAP_B8, 2, 1);
+                    let p64_cap = bsl_pipe(SHADER_QDF2_COPY_TAP_B8, SHADER_QDF2_COPY_TAP_B8_PTX, 2, 1);
                     vk_pipe_bind(p64_cap, [b64_cur, bsl_u32_1(tidx)], [b64_tfeat]);
                     vk_cmd_dispatch(p64_cap, 8, pfBu, 1);
                 }
@@ -2280,11 +2303,11 @@ fn run_basalt_gpu(
                     vk_pipe_bind(p64_qkv, [b64_cur, b_gdn_qkv_w, b_gdn_qkv_s, b_pos_buf, bsl_u32_5(pfBu, 12288, 2048, gl * 12288 * 128, gl * 12288)], [b64_qkvz]);
                     let p64_ba = tensor_pipe_gemm_f16_coop_m32n32_dyn();
                     vk_pipe_bind(p64_ba, [b64_cur, b_gdn_ba, b_pos_buf, bsl_u32_4(pfBu, 64, 2048, gl * 64 * 256)], [b64_ba]);
-                    let p64_gdn_p = vk_pipe_create(SHADER_BASALT_GDN_WY_PREP, 7, 2);
+                    let p64_gdn_p = bsl_pipe(SHADER_BASALT_GDN_WY_PREP, SHADER_BASALT_GDN_WY_PREP_PTX, 7, 2);
                     vk_pipe_bind(p64_gdn_p, [b64_qkvz, b64_ba, b_gdn_conv, b_gdn_prm, b_gdn_cst, b_pos_buf, c_gl], [b64_dn_tmp, b64_moe_mid]);
-                    let p64_gdn = vk_pipe_create(SHADER_BASALT_GDN_WY_RECUR, 4, 2);
+                    let p64_gdn = bsl_pipe(SHADER_BASALT_GDN_WY_RECUR, SHADER_BASALT_GDN_WY_RECUR_PTX, 4, 2);
                     vk_pipe_bind(p64_gdn, [b64_dn_tmp, b64_moe_mid, b_pos_buf, c_gl], [b_gdn_sst, b64_ssm_w]);
-                    let p64_gnm = vk_pipe_create(SHADER_BASALT_GDN_NORM_F32_B64, 5, 2);
+                    let p64_gnm = bsl_pipe(SHADER_BASALT_GDN_NORM_F32_B64, SHADER_BASALT_GDN_NORM_F32_B64_PTX, 5, 2);
                     vk_pipe_bind(p64_gnm, [b64_ssm_w, b64_qkvz, b_gdn_prm, b_pos_buf, c_gl], [b64_mid_f32, b_gdn_cst]);
                     let p64_go = tensor_pipe_gemm_i8_coop_dyn();
                     vk_pipe_bind(p64_go, [b64_mid_f32, b_gdn_out_w, b_gdn_out_s, b_pos_buf, bsl_u32_5(pfBu, 2048, 4096, gl * 2048 * 256, gl * 2048)], [b64_blk_out]);
@@ -2305,9 +2328,9 @@ fn run_basalt_gpu(
                     vk_pipe_bind(p64_ak, [b64_cur, b_att_k_w, b_att_k_s, b_pos_buf, bsl_u32_5(pfBu, 512, 2048, al * 512 * 128, al * 512)], [b64_att_k]);
                     let p64_av = tensor_pipe_gemm_i8_coop_dyn();
                     vk_pipe_bind(p64_av, [b64_cur, b_att_v_w, b_att_v_s, b_pos_buf, bsl_u32_5(pfBu, 512, 2048, al * 512 * 128, al * 512)], [b64_att_v]);
-                    let p64_kvw = vk_pipe_create(SHADER_BASALT_QSA_KV_WRITE_F16, 6, 2);
+                    let p64_kvw = bsl_pipe(SHADER_BASALT_QSA_KV_WRITE_F16, SHADER_BASALT_QSA_KV_WRITE_F16_PTX, 6, 2);
                     vk_pipe_bind(p64_kvw, [b64_att_k, b64_att_v, b_att_qkn, b_cossin, b_pos_buf, c_al], [b_k_cache, b_v_cache]);
-                    let p64_qa = vk_pipe_create(SHADER_BASALT_QSA_ATTN_F16_FLASH, 7, 1);
+                    let p64_qa = bsl_pipe(SHADER_BASALT_QSA_ATTN_F16_FLASH, SHADER_BASALT_QSA_ATTN_F16_FLASH_PTX, 7, 1);
                     vk_pipe_bind(p64_qa, [b64_att_q, b_att_qkn, b_cossin, b_k_cache, b_v_cache, b_pos_buf, c_al], [b64_mid_f32]);
                     let p64_ao = tensor_pipe_gemm_i8_coop_dyn();
                     vk_pipe_bind(p64_ao, [b64_mid_f32, b_att_o_w, b_att_o_s, b_pos_buf, bsl_u32_5(pfBu, 2048, 4096, al * 2048 * 256, al * 2048)], [b64_blk_out]);
@@ -2321,13 +2344,13 @@ fn run_basalt_gpu(
                     att_idx = att_idx + 1;
                 }
 
-                let p64_cnf = vk_pipe_create(SHADER_BASALT_HC_COMBINE_NORM_F32_B64, 5, 2);
+                let p64_cnf = bsl_pipe(SHADER_BASALT_HC_COMBINE_NORM_F32_B64, SHADER_BASALT_HC_COMBINE_NORM_F32_B64_PTX, 5, 2);
                 vk_pipe_bind(p64_cnf, [b64_blk_out, b64_inj4, b_hc_norm, b_pos_buf, bsl_u32_2(f_hc * 8192, 2)], [b64_res_hc, b64_hc_n]);
-                let p64_fd = vk_pipe_create(SHADER_BASALT_GEMM_I8_COOP_M32N32_SILU25, 5, 1);
+                let p64_fd = bsl_pipe(SHADER_BASALT_GEMM_I8_COOP_M32N32_SILU25, SHADER_BASALT_GEMM_I8_COOP_M32N32_SILU25_PTX, 5, 1);
                 vk_pipe_bind(p64_fd, [b64_hc_n, b_hc_dn_w, b_hc_dn_s, b_pos_buf, bsl_u32_5(pfBu, 256, 8192, f_hc * 256 * 512, f_hc * 256)], [b64_hc_ds]);
-                let p64_fi = vk_pipe_create(SHADER_BASALT_GEMM_F16_N4_TOK, 4, 1);
+                let p64_fi = bsl_pipe(SHADER_BASALT_GEMM_F16_N4_TOK, SHADER_BASALT_GEMM_F16_N4_TOK_PTX, 4, 1);
                 vk_pipe_bind(p64_fi, [b64_hc_n, b_hc_inj, b_pos_buf, bsl_u32_4(4, 8192, f_hc * 4 * 1024, 4)], [b64_inj4]);
-                let p64_fu = vk_pipe_create(SHADER_BASALT_HC_UP_MIX_COOP, 6, 1);
+                let p64_fu = bsl_pipe(SHADER_BASALT_HC_UP_MIX_COOP, SHADER_BASALT_HC_UP_MIX_COOP_PTX, 6, 1);
                 vk_pipe_bind(p64_fu, [b64_hc_ds, b_hc_up_w, b_hc_up_s, b64_hc_n, b_pos_buf, bsl_u32_2(f_hc * 8192 * 16, f_hc * 8192)], [b64_cur]);
                 vk_cmd_dispatch(p64_cnf, 1, pfBu, 1); vk_cmd_barrier();
                 vk_cmd_dispatch(p64_fi, 1, pfBu, 1);
@@ -2343,31 +2366,31 @@ fn run_basalt_gpu(
                 vk_pipe_bind(p64_shgu, [b64_cur, b_sh_g_w, b_sh_g_s, b_sh_u_w, b_sh_u_s, b_pos_buf, bsl_u32_5(pfBu, 512, 2048, lu * 512 * 128, lu * 512)], [b64_sh_mid]);
                 let p64_shd = tensor_pipe_gemm_i8_coop_dyn();
                 vk_pipe_bind(p64_shd, [b64_sh_mid, b_sh_d_w, b_sh_d_s, b_pos_buf, bsl_u32_5(pfBu, 2048, 512, lu * 2048 * 32, lu * 2048)], [b64_sh_out]);
-                let p64_rt_top = vk_pipe_create(SHADER_BASALT_ROUTER_TOP8_RD, 4, 2);
+                let p64_rt_top = bsl_pipe(SHADER_BASALT_ROUTER_TOP8_RD, SHADER_BASALT_ROUTER_TOP8_RD_PTX, 4, 2);
                 vk_pipe_bind(p64_rt_top, [b64_rt_log, b_slot_map, b_rd_cfg, bsl_u32_1(lu)], [b64_top_ids, b64_top_w]);
-                let p64_cnt = vk_pipe_create(SHADER_BASALT_MOE_COUNT_B64, 3, 2);
+                let p64_cnt = bsl_pipe(SHADER_BASALT_MOE_COUNT_B64, SHADER_BASALT_MOE_COUNT_B64_PTX, 3, 2);
                 vk_pipe_bind(p64_cnt, [b64_top_ids, b_pos_buf, bsl_u32_1(lu)], [b64_hit_cnt, b64_sub_off]);
-                let p64_spl = vk_pipe_create(SHADER_BASALT_MOE_SPLIT_B64, 6, 7);
+                let p64_spl = bsl_pipe(SHADER_BASALT_MOE_SPLIT_B64, SHADER_BASALT_MOE_SPLIT_B64_PTX, 6, 7);
                 let split_bank_lim: u32 = if use_hybrid_pf { 4 } else { 6 };
                 vk_pipe_bind(p64_spl, [b64_top_ids, b64_hit_cnt, b64_sub_off, b_slot_map, b_pos_buf, bsl_u32_3(lu, host_bank_cap as u32, split_bank_lim)],
                     [b64_pl_eid, b64_pl_cnt, b64_pl_ts, b64_pl_n, b64_cold_meta, b64_cold_info, b64_cold_ts]);
                 var p64_mgu: i64 = -1;
                 var p64_mdn: i64 = -1;
                 if use_hybrid_pf {
-                    p64_mgu = vk_pipe_create(SHADER_BASALT_MOE_NVFP4_GATE_UP_VRAM4, 11, 1);
+                    p64_mgu = bsl_pipe(SHADER_BASALT_MOE_NVFP4_GATE_UP_VRAM4, SHADER_BASALT_MOE_NVFP4_GATE_UP_VRAM4_PTX, 11, 1);
                     vk_pipe_bind(p64_mgu, [b64_cur, b64_pl_eid, b64_pl_cnt, b64_pl_ts, b64_pl_n, b_slot_map, b_exp0, b_exp1, b_exp2, b_exp3, bsl_u32_4(lu, 110593, 36864, 110592)], [b64_moe_mid]);
-                    p64_mdn = vk_pipe_create(SHADER_BASALT_MOE_NVFP4_DOWN_VRAM4, 12, 1);
+                    p64_mdn = bsl_pipe(SHADER_BASALT_MOE_NVFP4_DOWN_VRAM4, SHADER_BASALT_MOE_NVFP4_DOWN_VRAM4_PTX, 12, 1);
                     vk_pipe_bind(p64_mdn, [b64_moe_mid, b64_top_w, b64_pl_eid, b64_pl_cnt, b64_pl_ts, b64_pl_n, b_slot_map, b_exp0, b_exp1, b_exp2, b_exp3, bsl_u32_4(lu, 110593, 73728, 110592)], [b64_dn_tmp]);
                 } else {
-                    p64_mgu = vk_pipe_create(SHADER_BASALT_MOE_NVFP4_GATE_UP_COOP, 13, 1);
+                    p64_mgu = bsl_pipe(SHADER_BASALT_MOE_NVFP4_GATE_UP_COOP, SHADER_BASALT_MOE_NVFP4_GATE_UP_COOP_PTX, 13, 1);
                     vk_pipe_bind(p64_mgu, [b64_cur, b64_pl_eid, b64_pl_cnt, b64_pl_ts, b64_pl_n, b_slot_map, b_exp0, b_exp1, b_exp2, b_exp3, b_exp4, b_exp5, bsl_u32_4(lu, 110593, 36864, 110592)], [b64_moe_mid]);
-                    p64_mdn = vk_pipe_create(SHADER_BASALT_MOE_NVFP4_DOWN_COOP, 14, 1);
+                    p64_mdn = bsl_pipe(SHADER_BASALT_MOE_NVFP4_DOWN_COOP, SHADER_BASALT_MOE_NVFP4_DOWN_COOP_PTX, 14, 1);
                     vk_pipe_bind(p64_mdn, [b64_moe_mid, b64_top_w, b64_pl_eid, b64_pl_cnt, b64_pl_ts, b64_pl_n, b_slot_map, b_exp0, b_exp1, b_exp2, b_exp3, b_exp4, b_exp5, bsl_u32_4(lu, 110593, 73728, 110592)], [b64_dn_tmp]);
                 }
 
                 let h_next = ((l + 1) * 2) as u32;
                 let do_n64: u32 = if l == 0 || l == (L - 1) { 0 } else { 2 };
-                let p64_cnn = vk_pipe_create(SHADER_BASALT_HC_COMBINE_NORM_MOE_F32_B64, 8, 2);
+                let p64_cnn = bsl_pipe(SHADER_BASALT_HC_COMBINE_NORM_MOE_F32_B64, SHADER_BASALT_HC_COMBINE_NORM_MOE_F32_B64_PTX, 8, 2);
                 vk_pipe_bind(p64_cnn, [b64_dn_tmp, b64_top_ids, b64_sh_out, b64_sh_gt, b64_inj4, b_hc_norm, b_pos_buf, bsl_u32_2(h_next * 8192, do_n64)], [b64_res_hc, b64_hc_n]);
 
                 if use_hybrid_pf {
@@ -2417,7 +2440,7 @@ fn run_basalt_gpu(
             }
 
             // Slot 99: B=512 Last-Token Final Output HC Norm + Head_I8 + Argmax (eliminates B=1 tail!)
-            let p64_last_hn = vk_pipe_create(SHADER_BASALT_LAST_HC_NORM_Q8_B64, 4, 3);
+            let p64_last_hn = bsl_pipe(SHADER_BASALT_LAST_HC_NORM_Q8_B64, SHADER_BASALT_LAST_HC_NORM_Q8_B64_PTX, 4, 3);
             vk_pipe_bind(p64_last_hn, [b64_res_hc, b_hc_norm, b_pos_buf, bsl_u32_1(o_hc * 8192)], [b_hc_n, b_hc_nq8, b_hc_ndb]);
             vk_cmd_select(99);
             vk_cmd_begin_reusable();
@@ -3197,8 +3220,8 @@ fn run_basalt_gpu(
             let t_ao  = bsl_bench_pipe(pr8_ao, 512, 1, 1, 16) * 10.0;
             let t_rt  = bsl_bench_pipe(pr8_rt, 256, 1, 1, 16) * 40.0;
             let t_shg = bsl_bench_pipe(pr8_shg, 32, 1, 1, 16) * 40.0;
-            let t_mgu = bsl_bench_pipe(pr8_mgu, 64, 64, 1, 16) * 40.0;
-            let t_mdn = bsl_bench_pipe(pr8_mdn, 64, 64, 1, 16) * 40.0;
+            let t_mgu = bsl_bench_pipe(pr8_mgu, if vk_cuda_cc() >= 120 { 128 } else { 64 }, 64, if vk_cuda_cc() >= 120 { 2 } else { 1 }, 16) * 40.0;
+            let t_mdn = bsl_bench_pipe(pr8_mdn, if vk_cuda_cc() >= 120 { 256 } else { 64 }, 64, 1, 16) * 40.0;
             let t_mrd = bsl_bench_pipe(pr8_mred, 4, 8, 1, 16) * 40.0;
             let t_sd  = bsl_bench_pipe(pr8_sd, 512, 1, 1, 16) * 40.0;
             let t_lm  = bsl_bench_pipe(pr8_lm, (V / 64) as u32, 1, 1, 8);

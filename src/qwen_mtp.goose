@@ -18,10 +18,17 @@ import file_io;
 import basalt_fmt;
 import qwen_df2;
 import vk_compute from "da-z/goose-gpu@v0.1.0";
+import pups_ptx from "../gpu/pups_ptx";
+import basalt_ptx from "../gpu/basalt_ptx";
+import qwen_mtp_ptx from "../gpu/qwen_mtp_ptx";
 import tensor from "da-z/goose-tensor@v0.1.0";
 import pups_shaders from "../gpu/pups";
 import basalt_shaders from "../gpu/basalt";
 import qwen_mtp_shaders from "../gpu/qwen_mtp";
+
+fn qmtp_pipe(vk_s: const u8[:], cu_s: const u8[:], n_ro: i64, n_rw: i64) -> i64 {
+    return vk_pipe_create(if vk_is_cuda() != 0 { cu_s } else { vk_s }, n_ro, n_rw);
+}
 
 root struct QwenMtp {
     ok: bool,
@@ -431,85 +438,85 @@ fn qmtp_init_from_basalt(
     let b_out_prob = vk_buf_create_host(4);
 
     // 4. Create pipelines
-    let p_n_emb = vk_pipe_create(SHADER_QMTP_RMS_NORM_Q8, 3, 2);
+    let p_n_emb = qmtp_pipe(SHADER_QMTP_RMS_NORM_Q8, SHADER_QMTP_RMS_NORM_Q8_PTX, 3, 2);
     vk_pipe_bind(p_n_emb, [b_emb_in, b_pre_emb_n, qmtp_u32_1(2048)], [b_eq8, b_edb]);
-    let p_n_hid = vk_pipe_create(SHADER_QMTP_RMS_NORM_Q8, 3, 2);
+    let p_n_hid = qmtp_pipe(SHADER_QMTP_RMS_NORM_Q8, SHADER_QMTP_RMS_NORM_Q8_PTX, 3, 2);
     vk_pipe_bind(p_n_hid, [b_r_in, b_pre_hid_n, qmtp_u32_1(8192)], [b_hq8, b_hdb]);
-    let p_fce = vk_pipe_create(SHADER_PUPS_GEMV_Q8_0, 5, 1);
+    let p_fce = qmtp_pipe(SHADER_PUPS_GEMV_Q8_0, SHADER_PUPS_GEMV_Q8_0_PTX, 5, 1);
     vk_pipe_bind(p_fce, [b_eq8, b_edb, b_fce_q, b_fce_s, qmtp_u32_4(2048, 64, 0, 0)], [b_e2]);
-    let p_fch = vk_pipe_create(SHADER_QMTP_FC_HIDDEN_Q8_0, 4, 1);
+    let p_fch = qmtp_pipe(SHADER_QMTP_FC_HIDDEN_Q8_0, SHADER_QMTP_FC_HIDDEN_Q8_0_PTX, 4, 1);
     vk_pipe_bind(p_fch, [b_hq8, b_hdb, b_fch_q, b_fch_s], [b_h2]);
-    let p_add_n = vk_pipe_create(SHADER_QMTP_ADD_BCAST_HC_NORM, 3, 4);
+    let p_add_n = qmtp_pipe(SHADER_QMTP_ADD_BCAST_HC_NORM, SHADER_QMTP_ADD_BCAST_HC_NORM_PTX, 3, 4);
     vk_pipe_bind(p_add_n, [b_h2, b_e2, b_hc_norms], [b_r_cur, b_hc_n, b_hc_nq8, b_hc_ndb]);
 
     let p_ad = tensor_pipe_gemm_i8_dp4a_b1();
     vk_pipe_bind(p_ad, [b_hc_nq8, b_hc_ndb, b_hc_dn_w, b_hc_dn_s, qmtp_u32_4(256, 512, 0, 0)], [b_hc_d]);
-    let p_ai = vk_pipe_create(SHADER_PUPS_GEMV_F16, 3, 1);
+    let p_ai = qmtp_pipe(SHADER_PUPS_GEMV_F16, SHADER_PUPS_GEMV_F16_PTX, 3, 1);
     vk_pipe_bind(p_ai, [b_hc_n, b_hc_inj, qmtp_u32_4(4, 8192, 0, 4)], [b_inj4]);
     let p_qd = tensor_pipe_quant_f32_q8();
     vk_pipe_bind(p_qd, [b_hc_d, qmtp_u32_2(256, 1)], [b_hc_dq8, b_hc_ddb]);
     let p_au = tensor_pipe_gemm_i8_dp4a_b1();
     vk_pipe_bind(p_au, [b_hc_dq8, b_hc_ddb, b_hc_up_w, b_hc_up_s, qmtp_u32_4(8192, 16, 0, 0)], [b_hc_u]);
-    let p_hcmix = vk_pipe_create(SHADER_PUPS_HC_MIX_Q8, 2, 3);
+    let p_hcmix = qmtp_pipe(SHADER_PUPS_HC_MIX_Q8, SHADER_PUPS_HC_MIX_Q8_PTX, 2, 3);
     vk_pipe_bind(p_hcmix, [b_hc_n, b_hc_u], [b_cur, b_cur_q8, b_cur_db]);
 
-    let p_q = vk_pipe_create(SHADER_PUPS_GEMV_Q8_0, 5, 1);
+    let p_q = qmtp_pipe(SHADER_PUPS_GEMV_Q8_0, SHADER_PUPS_GEMV_Q8_0_PTX, 5, 1);
     vk_pipe_bind(p_q, [b_cur_q8, b_cur_db, b_q_q, b_q_s, qmtp_u32_4(8192, 64, 0, 0)], [b_q_out]);
-    let p_k = vk_pipe_create(SHADER_PUPS_GEMV_Q8_0, 5, 1);
+    let p_k = qmtp_pipe(SHADER_PUPS_GEMV_Q8_0, SHADER_PUPS_GEMV_Q8_0_PTX, 5, 1);
     vk_pipe_bind(p_k, [b_cur_q8, b_cur_db, b_k_q, b_k_s, qmtp_u32_4(512, 64, 0, 0)], [b_k_out]);
-    let p_v = vk_pipe_create(SHADER_PUPS_GEMV_Q8_0, 5, 1);
+    let p_v = qmtp_pipe(SHADER_PUPS_GEMV_Q8_0, SHADER_PUPS_GEMV_Q8_0_PTX, 5, 1);
     vk_pipe_bind(p_v, [b_cur_q8, b_cur_db, b_v_q, b_v_s, qmtp_u32_4(512, 64, 0, 0)], [b_v_out]);
     let c_al0 = qmtp_u32_2(0, max_seq as u32);
-    let p_kvw = vk_pipe_create(SHADER_BASALT_QSA_KV_WRITE_F16, 6, 2);
+    let p_kvw = qmtp_pipe(SHADER_BASALT_QSA_KV_WRITE_F16, SHADER_BASALT_QSA_KV_WRITE_F16_PTX, 6, 2);
     vk_pipe_bind(p_kvw, [b_k_out, b_v_out, b_qkn, b_cossin, b_pos, c_al0], [b_k_cache, b_v_cache]);
-    let p_qa = vk_pipe_create(SHADER_BASALT_QSA_ATTN_F16_Q8, 7, 2);
+    let p_qa = qmtp_pipe(SHADER_BASALT_QSA_ATTN_F16_Q8, SHADER_BASALT_QSA_ATTN_F16_Q8_PTX, 7, 2);
     vk_pipe_bind(p_qa, [b_q_out, b_qkn, b_cossin, b_k_cache, b_v_cache, b_pos, c_al0], [b_mid_q8, b_mid_db]);
-    let p_o = vk_pipe_create(SHADER_PUPS_GEMV_Q8_0, 5, 1);
+    let p_o = qmtp_pipe(SHADER_PUPS_GEMV_Q8_0, SHADER_PUPS_GEMV_Q8_0_PTX, 5, 1);
     vk_pipe_bind(p_o, [b_mid_q8, b_mid_db, b_o_q, b_o_s, qmtp_u32_4(2048, 128, 0, 0)], [b_blk_out]);
 
-    let p_cnf = vk_pipe_create(SHADER_BASALT_HC_COMBINE_NORM, 4, 4);
+    let p_cnf = qmtp_pipe(SHADER_BASALT_HC_COMBINE_NORM, SHADER_BASALT_HC_COMBINE_NORM_PTX, 4, 4);
     vk_pipe_bind(p_cnf, [b_blk_out, b_inj4, b_hc_norms, qmtp_u32_2(8192, 1)], [b_r_cur, b_hc_n, b_hc_nq8, b_hc_ndb]);
     let p_fd = tensor_pipe_gemm_i8_dp4a_b1();
     vk_pipe_bind(p_fd, [b_hc_nq8, b_hc_ndb, b_hc_dn_w, b_hc_dn_s, qmtp_u32_4(256, 512, 256 * 512, 256)], [b_hc_d]);
-    let p_fi = vk_pipe_create(SHADER_PUPS_GEMV_F16, 3, 1);
+    let p_fi = qmtp_pipe(SHADER_PUPS_GEMV_F16, SHADER_PUPS_GEMV_F16_PTX, 3, 1);
     vk_pipe_bind(p_fi, [b_hc_n, b_hc_inj, qmtp_u32_4(4, 8192, 4 * 4096, 4)], [b_inj4]);
     let p_fu = tensor_pipe_gemm_i8_dp4a_b1();
     vk_pipe_bind(p_fu, [b_hc_dq8, b_hc_ddb, b_hc_up_w, b_hc_up_s, qmtp_u32_4(8192, 16, 8192 * 16, 8192)], [b_hc_u]);
 
-    let p_rt = vk_pipe_create(SHADER_PUPS_GEMV_F16, 3, 1);
+    let p_rt = qmtp_pipe(SHADER_PUPS_GEMV_F16, SHADER_PUPS_GEMV_F16_PTX, 3, 1);
     vk_pipe_bind(p_rt, [b_cur, b_router, qmtp_u32_4(256, 2048, 0, 0)], [b_rt_log]);
-    let p_sg = vk_pipe_create(SHADER_PUPS_GEMV_F16, 3, 1);
+    let p_sg = qmtp_pipe(SHADER_PUPS_GEMV_F16, SHADER_PUPS_GEMV_F16_PTX, 3, 1);
     vk_pipe_bind(p_sg, [b_cur, b_sh_gate, qmtp_u32_4(1, 2048, 0, 0)], [b_sh_gt]);
-    let p_shg = vk_pipe_create(SHADER_PUPS_GEMV_Q8_0, 5, 1);
+    let p_shg = qmtp_pipe(SHADER_PUPS_GEMV_Q8_0, SHADER_PUPS_GEMV_Q8_0_PTX, 5, 1);
     vk_pipe_bind(p_shg, [b_cur_q8, b_cur_db, b_shg_q, b_shg_s, qmtp_u32_4(512, 64, 0, 0)], [b_sh_g]);
-    let p_shu = vk_pipe_create(SHADER_PUPS_GEMV_Q8_0, 5, 1);
+    let p_shu = qmtp_pipe(SHADER_PUPS_GEMV_Q8_0, SHADER_PUPS_GEMV_Q8_0_PTX, 5, 1);
     vk_pipe_bind(p_shu, [b_cur_q8, b_cur_db, b_shu_q, b_shu_s, qmtp_u32_4(512, 64, 0, 0)], [b_sh_u]);
-    let p_rt_top = vk_pipe_create(SHADER_BASALT_ROUTER_TOP8, 1, 2);
+    let p_rt_top = qmtp_pipe(SHADER_BASALT_ROUTER_TOP8, SHADER_BASALT_ROUTER_TOP8_PTX, 1, 2);
     vk_pipe_bind(p_rt_top, [b_rt_log], [b_top_ids, b_top_w]);
-    let p_sh_sw = vk_pipe_create(SHADER_PUPS_SILU_Q8, 3, 2);
+    let p_sh_sw = qmtp_pipe(SHADER_PUPS_SILU_Q8, SHADER_PUPS_SILU_Q8_PTX, 3, 2);
     vk_pipe_bind(p_sh_sw, [b_sh_g, b_sh_u, qmtp_u32_1(1)], [b_sh_q8, b_sh_db]);
-    let p_shd = vk_pipe_create(SHADER_PUPS_GEMV_Q8_0, 5, 1);
+    let p_shd = qmtp_pipe(SHADER_PUPS_GEMV_Q8_0, SHADER_PUPS_GEMV_Q8_0_PTX, 5, 1);
     vk_pipe_bind(p_shd, [b_sh_q8, b_sh_db, b_shd_q, b_shd_s, qmtp_u32_4(2048, 16, 0, 0)], [b_sh_out]);
-    let p_mgu = vk_pipe_create(SHADER_QMTP_MOE_Q2_GU_SILU, 4, 1);
+    let p_mgu = qmtp_pipe(SHADER_QMTP_MOE_Q2_GU_SILU, SHADER_QMTP_MOE_Q2_GU_SILU_PTX, 4, 1);
     vk_pipe_bind(p_mgu, [b_cur_q8, b_cur_db, b_top_ids, b_experts], [b_moe_mid]);
-    let p_qmid = vk_pipe_create(SHADER_BASALT_QUANT_Q8_MID, 1, 2);
+    let p_qmid = qmtp_pipe(SHADER_BASALT_QUANT_Q8_MID, SHADER_BASALT_QUANT_Q8_MID_PTX, 1, 2);
     vk_pipe_bind(p_qmid, [b_moe_mid], [b_moe_mq8, b_moe_md]);
-    let p_mdn = vk_pipe_create(SHADER_QMTP_MOE_Q2_DOWN_COMBINE, 7, 1);
+    let p_mdn = qmtp_pipe(SHADER_QMTP_MOE_Q2_DOWN_COMBINE, SHADER_QMTP_MOE_Q2_DOWN_COMBINE_PTX, 7, 1);
     vk_pipe_bind(p_mdn, [b_moe_mq8, b_moe_md, b_top_ids, b_top_w, b_experts, b_sh_out, b_sh_gt], [b_blk_out]);
 
-    let p_cnm = vk_pipe_create(SHADER_BASALT_HC_COMBINE_NORM, 4, 4);
+    let p_cnm = qmtp_pipe(SHADER_BASALT_HC_COMBINE_NORM, SHADER_BASALT_HC_COMBINE_NORM_PTX, 4, 4);
     vk_pipe_bind(p_cnm, [b_blk_out, b_inj4, b_hc_norms, qmtp_u32_2(16384, 1)], [b_r_cur, b_hc_n, b_hc_nq8, b_hc_ndb]);
-    let p_self_cp = vk_pipe_create(SHADER_QMTP_COPY_R_ROW, 2, 1);
+    let p_self_cp = qmtp_pipe(SHADER_QMTP_COPY_R_ROW, SHADER_QMTP_COPY_R_ROW_PTX, 2, 1);
     vk_pipe_bind(p_self_cp, [b_r_cur, qmtp_u32_1(0)], [b_r_in]);
     let p_od = tensor_pipe_gemm_i8_dp4a_b1();
     vk_pipe_bind(p_od, [b_hc_nq8, b_hc_ndb, b_hc_dn_w, b_hc_dn_s, qmtp_u32_4(256, 512, 2 * 256 * 512, 2 * 256)], [b_hc_d]);
     let p_ou = tensor_pipe_gemm_i8_dp4a_b1();
     vk_pipe_bind(p_ou, [b_hc_dq8, b_hc_ddb, b_hc_up_w, b_hc_up_s, qmtp_u32_4(8192, 16, 2 * 8192 * 16, 2 * 8192)], [b_hc_u]);
-    let p_lm = vk_pipe_create(SHADER_QMTP_HEAD_I8_DVOCAB, 6, 1);
+    let p_lm = qmtp_pipe(SHADER_QMTP_HEAD_I8_DVOCAB, SHADER_QMTP_HEAD_I8_DVOCAB_PTX, 6, 1);
     vk_pipe_bind(p_lm, [b_cur_q8, b_cur_db, b_lm_w, b_lm_s, b_dvocab, b_dv_cfg], [b_logits]);
-    let p_a1 = vk_pipe_create(SHADER_QMTP_ARGMAX_PROB_P1, 2, 3);
+    let p_a1 = qmtp_pipe(SHADER_QMTP_ARGMAX_PROB_P1, SHADER_QMTP_ARGMAX_PROB_P1_PTX, 2, 3);
     vk_pipe_bind(p_a1, [b_logits, b_dv_cfg], [b_pval, b_pidx, b_psum]);
-    let p_a2 = vk_pipe_create(SHADER_QMTP_ARGMAX_PROB_P2, 4, 2);
+    let p_a2 = qmtp_pipe(SHADER_QMTP_ARGMAX_PROB_P2, SHADER_QMTP_ARGMAX_PROB_P2_PTX, 4, 2);
     vk_pipe_bind(p_a2, [b_pval, b_pidx, b_psum, b_dvocab], [b_out_tok, b_out_prob]);
 
     // 5. Record Slot 101: KV-only catch-up
@@ -576,7 +583,7 @@ fn qmtp_init_from_basalt(
     vk_cmd_end();
 
     // 7. Record Slots 103..105: Zero-download GPU copy from target residual buffers into b_r_in!
-    let p_cp1 = vk_pipe_create(SHADER_QMTP_COPY_R_ROW, 2, 1);
+    let p_cp1 = qmtp_pipe(SHADER_QMTP_COPY_R_ROW, SHADER_QMTP_COPY_R_ROW_PTX, 2, 1);
     vk_pipe_bind(p_cp1, [b_res_hc, qmtp_u32_1(0)], [b_r_in]);
     vk_cmd_select(103);
     vk_cmd_begin_reusable();
@@ -585,7 +592,7 @@ fn qmtp_init_from_basalt(
 
     mtp.has_b8_copy = false;
     if b8_res_hc >= 0 {
-        let p_cp8 = vk_pipe_create(SHADER_QMTP_COPY_R_ROW, 2, 1);
+        let p_cp8 = qmtp_pipe(SHADER_QMTP_COPY_R_ROW, SHADER_QMTP_COPY_R_ROW_PTX, 2, 1);
         vk_pipe_bind(p_cp8, [b8_res_hc, b_copy_row], [b_r_in]);
         vk_cmd_select(104);
         vk_cmd_begin_reusable();
@@ -596,7 +603,7 @@ fn qmtp_init_from_basalt(
 
     mtp.has_b64_copy = false;
     if b64_res_hc >= 0 {
-        let p_cp64 = vk_pipe_create(SHADER_QMTP_COPY_R_ROW, 2, 1);
+        let p_cp64 = qmtp_pipe(SHADER_QMTP_COPY_R_ROW, SHADER_QMTP_COPY_R_ROW_PTX, 2, 1);
         vk_pipe_bind(p_cp64, [b64_res_hc, b_copy_row], [b_r_in]);
         vk_cmd_select(105);
         vk_cmd_begin_reusable();

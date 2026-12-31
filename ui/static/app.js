@@ -3173,7 +3173,6 @@
                   <div class="composer-left">
                     <button type="button" class="btn ghost sm ${state.settingsOpen ? "active" : ""}" id="toggle-settings-btn" title="Settings & tools" aria-pressed="${state.settingsOpen ? "true" : "false"}">${ICONS.sliders}</button>
                     ${renderModelPicker("up")}
-                    ${state.messages.length ? `<button type="button" class="btn ghost sm" id="clear-chat-btn" ${state.streaming ? "disabled" : ""}>Clear</button>` : ""}
                   </div>
                   <div class="composer-right">
                     ${state.streaming
