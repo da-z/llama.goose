@@ -2906,7 +2906,7 @@
         if (m.model) footParts.push(`<span>${esc(m.model)}</span>`);
         if (wallStr) footParts.push(`<span>${esc(wallStr)}</span>`);
         if (t && Number(t.predicted_per_second) > 0) footParts.push(`<span class="hi">${fmtNum(t.predicted_per_second, 1)} tok/s</span>`);
-        if (t && Number(t.prompt_ms) > 0) footParts.push(`<span title="Time to first token (prompt prefill)">TTFT ${fmtNum(t.prompt_ms, 0)} ms</span>`);
+        if (t && Number(t.prompt_ms) > 0) footParts.push(`<span title="Time to first token (prompt prefill)">TTFT ${fmtWallMs(Number(t.prompt_ms))}</span>`);
         if (u) footParts.push(`<span title="${inTok} prompt tokens in, ${outTok} generated tokens out">${inTok} in, ${outTok} out</span>`);
 
         const footHtml = m.error
@@ -3203,7 +3203,7 @@
             <div class="hero-col">
               <div class="hero-k">
                 <span>Prefill</span>
-                <span>TTFT ${fmtNum(tel.last_ttft_ms, 0)} ms</span>
+                <span>TTFT ${fmtWallMs(Number(tel.last_ttft_ms)) || "0 ms"}</span>
               </div>
               <div class="hero-hd">
                 <div class="hero-val">${fmtNum(tel.prefill_tps, 0)}</div>
@@ -3283,7 +3283,7 @@
                         <td class="mono" style="color:var(--fg-faint)">${esc(r.ts)}</td>
                         <td class="mono">${esc(r.model)}</td>
                         <td class="num">${Number(r.prompt_tokens || 0)} in / ${Number(r.completion_tokens || 0)} out</td>
-                        <td class="num">${fmtNum(r.prompt_ms, 0)} ms</td>
+                        <td class="num">${fmtWallMs(Number(r.prompt_ms)) || "0 ms"}</td>
                         <td class="num">${fmtNum(r.decode_tps, 1)} t/s</td>
                         <td><span class="chip ${Number(r.status) === 200 ? "ok" : "err"}">${Number(r.status)}</span></td>
                       </tr>`).join("")}
@@ -3306,8 +3306,8 @@
                   <div class="kv-list">
                     <div class="kv-row"><span class="kv-k">Prompt tokens</span><span class="kv-v">${Number(active.prompt_tokens || 0)}</span></div>
                     <div class="kv-row"><span class="kv-k">Completion tokens</span><span class="kv-v">${Number(active.completion_tokens || 0)}</span></div>
-                    <div class="kv-row"><span class="kv-k">Prefill</span><span class="kv-v">${fmtNum(active.prefill_tps, 1)} tok/s (${fmtNum(active.prompt_ms, 1)} ms)</span></div>
-                    <div class="kv-row"><span class="kv-k">Decode</span><span class="kv-v">${fmtNum(active.decode_tps, 1)} tok/s (${fmtNum(active.decode_ms, 1)} ms)</span></div>
+                    <div class="kv-row"><span class="kv-k">Prefill</span><span class="kv-v">${fmtNum(active.prefill_tps, 1)} tok/s (${fmtWallMs(Number(active.prompt_ms)) || "0 ms"})</span></div>
+                    <div class="kv-row"><span class="kv-k">Decode</span><span class="kv-v">${fmtNum(active.decode_tps, 1)} tok/s (${fmtWallMs(Number(active.decode_ms)) || "0 ms"})</span></div>
                   </div>
                 </div>
                 <div class="hw-card-h">Prompt Preview</div>
