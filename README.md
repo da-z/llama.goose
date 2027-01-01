@@ -14,9 +14,9 @@ A clean-room, AnTT-verified LLM inference engine written in pure [Goose](https:/
 | Layer | Implementation | Details |
 | --- | --- | --- |
 | GGUF v2/v3 (`src/gguf.goose`) | Pure-Goose parser and BPE encoder | Reads `F32`, `F16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q8_0`, `Q4_K`, `Q6_K` (plus compile-tested `Q5_K`), `TQ1_G` (`Loyal Puli 1.5`), and `PTQ1_S` (`Pack of Pups`). Non-`Q4_0` standard GGUF weights are lossily repacked to symmetric Group-32 `Q4_0` at load time. Supports untied `output.weight`, architecture metadata, `tokenizer.ggml.tokens`, and `tokenizer.ggml.merges` via FNV-1a hash tables (`--prompt`, `--n-gen`, `--max-seq`, `--profile`). |
-| `.basalt` v2/v3 (`src/basalt_fmt.goose`, `src/basalt.goose`, `src/inkling2.goose`, `src/qwen_mtp.goose`) | Native `"BASALTMF"` NVFP4 engines (Qwen4 35B-A3B + Inkling 2 Mini) | 6-bank VRAM and host-mapped PCIe 5.0 NVFP4 expert tiering, Belady topic-aware prefill pre-warming, TinyLFU adaptive GPU VRAM swapping, optional Lagrangian rate-distortion VRAM routing (`--route-prior`), built-in 5-layer `Q8_0` DFlash-2 (`--dflash`) or 1-layer `Q8_0`+`Q2_0` MTP (`--mtp`, `--mtp-th`) speculative decoding + `SuffixDrafter`, `B=512` cooperative-matrix prefill, and native 24L/48-visit looped Inkling 2 Mini execution with embedded 5-layer DFlash-2 block-diffusion drafting and batched `B=8` expert-grouped verification (Block AttnRes, 4-tap ShortConv, 3-way parallel low-rank loop controllers, relative bias, sink, and softcapped NVFP4 MoE). |
+| `.basalt` v2/v3 (`src/basalt_fmt.goose`, `src/basalt.goose`, `src/inkling2.goose`, `src/qwen_mtp.goose`) | Native `"BASALTMF"` NVFP4 engines (Qwen4 35B-A3B + Inkling 2 Mini) | 6-bank VRAM and host-mapped PCIe 5.0 NVFP4 expert tiering, Belady topic-aware prefill pre-warming, TinyLFU adaptive GPU VRAM swapping, optional lossy VRAM-biased expert routing (`--route-prior`, off by default), built-in 5-layer `Q8_0` DFlash-2 (`--dflash`) or 1-layer `Q8_0`+`Q2_0` MTP (`--mtp`, `--mtp-th`) speculative decoding + `SuffixDrafter`, `B=512` cooperative-matrix prefill, and native 24L/48-visit looped Inkling 2 Mini execution with embedded 5-layer DFlash-2 block-diffusion drafting and batched `B=8` expert-grouped verification (Block AttnRes, 4-tap ShortConv, 3-way parallel low-rank loop controllers, relative bias, sink, and softcapped NVFP4 MoE). |
 | Hugging Face `safetensors` and MLX (`src/safetensors.goose`) | File or model-directory loader | Accepts a `model.safetensors` file or model directory (`--model /path/to/model_dir`), parses sibling `config.json` and `tokenizer.json` (both `"a b"` and `["a", "b"]` merges, `added_tokens`, and UTF-8 JSON escapes), dequantizes `BF16`/`F16`/`F32` and MLX 4-bit/8-bit (`U32` + `.scales` + `.biases`, `group_size=32/64/128`) in parallel (`par for`), and permutes HF half-rotated RoPE rows into GGUF interleaved order. |
-| CUDA PTX + Graphs (`--target cuda`) | Same `.goose` kernels compiled to PTX (`sm_89` / Blackwell `sm_120a`) | Dynamically loads `libcuda.so.1` (Linux) or `nvcuda.dll` (Windows) with zero `libcudart` dependency. Executes barrier-grouped parallel CUDA Graph DAGs and native Blackwell `cvt.rn.f16x2.e2m1x2` + `__hfma2` FP4 MoE (`165–190 tok/s` on Inkling 2 Mini at 32K context on RTX 5080). |
+| CUDA PTX + Graphs (`--target cuda`) | Same `.goose` kernels compiled to PTX (`sm_89` / Blackwell `sm_120a`) | Dynamically loads `libcuda.so.1` (Linux) or `nvcuda.dll` (Windows) with zero `libcudart` dependency. Executes barrier-grouped parallel CUDA Graph DAGs and native Blackwell `cvt.rn.f16x2.e2m1x2` + `__hfma2` FP4 MoE. |
 | ROCm/HIP + Graphs (`--target hip`) | Same `.goose` kernels compiled to zero-header HIP C | Dynamically loads `libamdhip64.so` + `libhiprtc.so` (Linux) or `amdhip64.dll` + `hiprtc64.dll` (Windows) with zero ROCm SDK link dependencies. Compiles for the detected AMD architecture via HIPRTC (`gfx1036` / RDNA 2/3/4 / CDNA) and runs parallel HIP Graph DAGs. Override backend selection with `LLAMA_GOOSE_BACKEND=hip\|vulkan`. |
 | Vulkan 1.4 GPU (`gpu/` + `goose-tensor`) | 186 model shaders across 11 modules + 15 dual-target `goose-tensor` shaders | Compiled via `goose-antt compile-gpu`. Dynamically loads `libvulkan.so.1` (Linux) or `vulkan-1.dll` (Windows). Uses `requiredSubgroupSize = 32`, `VK_KHR_cooperative_matrix` (auto-gated for RDNA 2 / older GPUs), hardware DP4A, 128-bit `uvec4` loads, 4-warp Split-T FlashAttention, and pre-recorded multi-slot command buffers. |
 | Apple Silicon Metal (`--target metal`) | Same `.goose` kernels compiled to native MSL | Uses `simdgroup_half8x8` / `simdgroup_multiply_accumulate`, unified `MTLResourceStorageModeShared` memory, and a 256-entry PSO cache with no Objective-C++ or extra linker flags. |
@@ -75,11 +75,11 @@ If a repository is gated, sign in once with `hf auth login`.
 
 | Model | Format | Size | Min VRAM / RAM | Best for | Hugging Face download command |
 | --- | --- | ---: | ---: | --- | --- |
-| **Qwen4 35B-A3B NVFP4 (Official Basalt)** | `.basalt` (NVFP4 + built-in DFlash-2 & MTP) | ~34 GB disk | 16 GB VRAM + 32 GB RAM | Flagship coding & reasoning (`197–295 tok/s` via PCIe 5.0 tiering) | `hf download jesdga/Qwen4-35B-A3B-Basalt Qwen4-35B-A3B-NVFP4.basalt --local-dir ./models` ([HF](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt)) |
+| **Qwen4 35B-A3B NVFP4 (Official Basalt)** | `.basalt` (NVFP4 + built-in DFlash-2 & MTP) | ~34 GB disk | 16 GB VRAM + 32 GB RAM | Coding and general chat, with experts tiered between VRAM and RAM | `hf download jesdga/Qwen4-35B-A3B-Basalt Qwen4-35B-A3B-NVFP4.basalt --local-dir ./models` ([HF](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt)) |
 | **Qwen4 35B-A3B NVFP4 (Uncensored)** | `.basalt` (NVFP4 + built-in DFlash-2 & MTP) | ~34 GB disk | 16 GB VRAM + 32 GB RAM | Uncensored Qwen4 35B-A3B variant | `hf download da-z/Qwen4-35B-A3B-Uncensored-NVFP4-Basalt Qwen4-35B-A3B-Uncensored-NVFP4.basalt --local-dir ./models` |
-| **Inkling 2 Mini NVFP4 (Uncensored)** | `.basalt` (NVFP4) | Compact | 8–16 GB VRAM | Fast uncensored `.basalt` variant | `hf download da-z/Inkling-2-Mini-Uncensored-NVFP4-Basalt --local-dir ./models/inkling-2-mini` |
+| **Inkling 2 Mini NVFP4 (Uncensored)** | `.basalt` (NVFP4) | ~18 GB disk | 8–16 GB VRAM | Uncensored Inkling 2 Mini variant | `hf download da-z/Inkling-2-Mini-Uncensored-NVFP4-Basalt --local-dir ./models/inkling-2-mini` |
 | **Loyal Puli 1.5 30B** | GGUF `TQ1_G` (1.60 bpw ternary) | ~7 GB | 8 GB VRAM | High-throughput 30B MoE (`79–350 tok/s`) | `hf download LoyalAI/Loyal-Puli-1.5-30B-GGUF Loyal-Puli-1.5-30B-TQ1_G.gguf --local-dir ./models` |
-| **Llama 3.2 1B Instruct** | GGUF `Q4_K_M` / `Q4_0` | 737–770 MB | 2 GB VRAM or CPU | Fast local assistant (`726 tok/s` Vulkan, `4,678 tok/s` prefill, `206 tok/s` M2 Max, `73 tok/s` CPU) | `hf download bartowski/Llama-3.2-1B-Instruct-GGUF Llama-3.2-1B-Instruct-Q4_K_M.gguf --local-dir ./models` |
+| **Llama 3.2 1B Instruct** | GGUF `Q4_K_M` / `Q4_0` | 737–770 MB | 2 GB VRAM or CPU | Fast local assistant (`665 tok/s` Vulkan, `4,678 tok/s` prefill, `206 tok/s` M2 Max, `73 tok/s` CPU) | `hf download bartowski/Llama-3.2-1B-Instruct-GGUF Llama-3.2-1B-Instruct-Q4_K_M.gguf --local-dir ./models` |
 | **SmolLM2 135M Instruct** | GGUF `Q4_K_M` / `Q4_0` | 85–100 MB | 512 MB VRAM or CPU | Instant smoke test (`1,176 tok/s` Vulkan native `Q4_K_M`, `1,150 tok/s` CPU) | `hf download bartowski/SmolLM2-135M-Instruct-GGUF SmolLM2-135M-Instruct-Q4_K_M.gguf --local-dir ./models` |
 
 You can also download any standard Llama-family Hugging Face `safetensors` or MLX 4-bit/8-bit model directory and pass the folder directly to `--model`:
@@ -103,11 +103,11 @@ llama-goose --model ./models/SmolLM2-135M-Instruct-Q4_0.gguf --cpu --n-gen 128 -
 
 # Qwen4 35B-A3B NVFP4 (.basalt) with built-in MTP speculative decoding
 llama-goose --model ./models/Qwen4-35B-A3B-Uncensored-NVFP4.basalt \
-  --mtp --route-prior 0.8 --max-seq 32768 --n-gen 256
+  --mtp --max-seq 32768 --n-gen 256
 
 # Qwen4 35B-A3B NVFP4 (.basalt) with built-in 5-layer DFlash-2 drafter
 llama-goose --model ./models/Qwen4-35B-A3B-Uncensored-NVFP4.basalt \
-  --dflash ./models/Qwen4-35B-A3B-Uncensored-NVFP4.basalt --route-prior 0.8 --max-seq 32768
+  --dflash ./models/Qwen4-35B-A3B-Uncensored-NVFP4.basalt --max-seq 32768
 
 # Loyal Puli 1.5 30B ternary GGUF (batched B=4 decode)
 llama-goose --model ./models/Loyal-Puli-1.5-30B-TQ1_G.gguf --batch 4 --max-seq 16384 --n-gen 128
@@ -120,7 +120,7 @@ llama-goose --model ./models/Loyal-Puli-1.5-30B-TQ1_G.gguf --batch 4 --max-seq 1
 ```bash
 llama-goose --serve --port 8091 \
   --model ./models/Qwen4-35B-A3B-Uncensored-NVFP4.basalt \
-  --mtp --route-prior 0.8 --max-seq 32768
+  --mtp --max-seq 32768
 ```
 
 Query it with `curl`, any OpenAI SDK (`base_url="http://127.0.0.1:8091/v1"`), or [OpenCode](https://opencode.ai/):
@@ -159,7 +159,7 @@ Pass `--root ./ui` only if you want to serve assets from disk during frontend de
 | `--cpu` | Run on multi-threaded SIMD CPU instead of GPU |
 | `--mtp` / `--mtp-th <f>` | Enable `.basalt` 1-layer MTP speculative decoding and acceptance threshold (default `0.35`) |
 | `--dflash <path>` | Enable 5-layer DFlash-2 speculative decoding (`.basalt` section or `.safetensors` drafter) |
-| `--route-prior <f>` | VRAM-aware expert routing bias for `.basalt` MoE models (for example `0.8`) |
+| `--route-prior <f>` | Lossy. Biases `.basalt` MoE routing toward experts already in VRAM, which is faster but less accurate (default `0`, exact routing) |
 | `--batch <1\|4\|8>` | Parallel batch size for Loyal Puli `TQ1_G` decode |
 | `--serve` / `--port <N>` | Start the OpenAI-compatible HTTP/SSE server (default port `8091`) |
 | `--ui` / `--state <path>` | Start the embedded Inertia.js v3 Web UI server (default port `8093`) |
@@ -194,24 +194,28 @@ ln -sfn ../../rattle upstream/goose-antt/upstream/rattle
 
 Unless noted otherwise, x86/Vulkan benchmarks were measured on an **AMD Ryzen 7 9800X3D** (8-core / 16-thread Zen 5 AVX-512, 96 MB 3D V-Cache) and an **NVIDIA GeForce RTX 5080** (16 GB Blackwell).
 
-### 1. Native `.basalt` v2/v3 (`Qwen4-35B-A3B-Uncensored-NVFP4.basalt`, `34.4 GiB`, `40L` + DFlash-2)
+### 1. Native `.basalt` v2/v3 (Qwen4 35B-A3B and Inkling 2 Mini, NVFP4 + DFlash-2)
 
-Streams `dense_i8` (`1.42 GB`), `head_i8` (`509 MB`), `hc_fp8` (`354 MB`, repacked to per-row INT8 DP4A at load time), `dense` (`130 MB`), and `dflash2` (`294 MB` + 256-rank bilinear `candidate_selector` with `O(1)` BF16 LUT) alongside 6-bank tiered NVFP4 experts (`6,900` hot experts in VRAM via `--expert-profile`, `3,340` cold experts host-mapped over PCIe 5.0, a `64`-slot GDDR7 DMA staging bank, and GPU-side zero-copy adaptive VRAM swapping).
+For Qwen4 35B-A3B (`34.4 GB`, `40L`), the engine streams `dense_i8` (`1.42 GB`), `head_i8` (`509 MB`), `hc_fp8` (`354 MB`, repacked to per-row INT8 DP4A at load time), `dense` (`130 MB`), and `dflash2` (`294 MB` + 256-rank bilinear `candidate_selector` with `O(1)` BF16 LUT) alongside 6-bank tiered NVFP4 experts (`6,900` hot experts in VRAM via `--expert-profile`, `3,340` cold experts host-mapped over PCIe 5.0, a `64`-slot GDDR7 DMA staging bank, and GPU-side zero-copy adaptive VRAM swapping).
 
-| Workload (RTX 5080 16 GB) | `llama.goose` (Vulkan 1.4 / Goose CPU) | `basalt` v0.12.0 (CUDA 13.5 + AVX-512) | Ratio and key details |
-| --- | ---: | ---: | --- |
-| Prefill (`497` tok, `--route-prior 0.8`) | **`6,070.0 tok/s`** (`81.88 ms` warm, `96.4–116.6 ms` cold TTFT) | `3,573.9 tok/s` (`133.5 ms` warm, `2,350.3 ms` cold TTFT, `477` tok) | **`1.70×` warm** and **`20–24×` cold TTFT**. At `1,132` tokens (`max_seq=2048`), multi-chunk prefill reaches `3,869.0 tok/s` (`292.6 ms` cold TTFT). |
-| Prefill (`497` tok, exact Top-8) | **`4,745.1 tok/s`** (`104.74 ms` warm, `112.7 ms` cold TTFT, `1,523` DMA experts) | `3,573.9 tok/s` (`133.5 ms` warm, `2,350.3 ms` cold TTFT) | **`1.33×` warm** and **`20.9×` cold TTFT** with lossless `--route-prior 0` (`32/32` exact match vs `B=1` on the 73-token B-trees prompt). Multi-chunk `1,132` tokens runs at `3,810.5 tok/s` (`297.1 ms` cold). |
-| Prefill (`27–29` tok, Python quicksort) | **`299.1 tok/s`** (`90.3 ms` TTFT) | `338.3 tok/s` (`76.8 ms` warm, `2,257 ms` cold TTFT) | `B=8` chunked prefill with Belady pre-warming (`3.69×` up from `81.0 tok/s`, **`25.0×` faster cold TTFT**). |
-| Decode `B=8` + MTP (quicksort, `255` tok, `--route-prior 0.8`) | **`197.1 tok/s`** (`avg_accept=3.39`, `1.87 ms/round` MTP, `71.8 ms` cold TTFT) | `282.2 tok/s` (`--drafter mtp`, `avg_accept=2.52`, `2,500 ms` cold TTFT); `120.3 tok/s` (`--drafter dflash2`) | Higher acceptance rate than Basalt MTP (`3.39` vs `2.52`), **`1.18×` vs `llama.goose` DFlash-2** (`167.1 tok/s`), **`1.64×` vs Basalt DFlash-2**, and **`34.8×` faster cold TTFT** using 275 MB VRAM (`mtp/dense` `Q8_0` + `mtp/experts` `Q2_0` + 40,282-token `mtp/draft_vocab`). |
-| Decode `B=8` + MTP (ocean poem, `70` tok, exact Top-8) | **`135.8 tok/s`** (`avg_accept=2.69`, `119.9 ms` cold TTFT) | `296.4 tok/s` (`--drafter mtp`, `avg_accept=2.68`, `2,429 ms` cold TTFT); `164.7 tok/s` (`--drafter dflash2`) | Matches Basalt MTP acceptance rate (`2.69` vs `2.68`), exact `70/70` lossless token parity with DFlash-2 (`129.8 tok/s`), and **`20.3×` faster cold TTFT**. |
-| Decode `B=8` + DFlash-2 (quicksort, `--route-prior 0.8`) | **`295.6 tok/s`** (`297.1` GPU, `128` tok) / **`254.3 tok/s`** (`180` tok) | `146.1 tok/s` CLI (`6.84 ms/round`, `192` tok) | **`2.02×` vs Basalt CLI**. Verify takes `12.90–13.01 ms/step` at `99.9%` VRAM hit (`14.37 ms/step` with cold hits). On `basalt-bench`, Basalt CUDA + DFlash-2 reaches `513.8 tok/s` (`community-1` avg: `389` conv, `308` prose, `796` struct) and `12,362–22,098 tok/s` prefill (`16K–32K`); Basalt CUDA + MTP reaches `349` conv / `316` prose / `732` struct and `20,331 tok/s` (`32K` prefill). |
-| Decode `B=8` + DFlash-2 (quicksort, exact Top-8) | **`198.1 tok/s`** (`208.5` GPU, `5.05 ms/tok`, `182` tok) | `146.1 tok/s` CLI (`6.84 ms/round`) | **`1.36×` vs Basalt CLI** with exact Top-8 (`--route-prior 0`) and `avg_accept=5.20`. |
-| Decode `B=8` + DFlash-2 (DP summary, `--route-prior 0.8`) | **`196.9 tok/s`** (`199.8` GPU, `5.08 ms/tok`, `179` tok) | `134.8 tok/s` CLI (`6.36 ms/round`) | **`1.46×` vs Basalt CLI** (`avg_accept=3.73`, `99.7%` VRAM hit, `15.91 ms/round`). |
-| Decode `B=1` (ocean poem, `72` tok, no drafter) | **`109.5 tok/s`** (`118.4` GPU, `9.14 ms/tok`) | `102.3 tok/s` (`0` drafts accepted) | `2.85×` up from the initial `38.4 tok/s` (`7,350` hot VRAM experts). |
-| CPU NVFP4 MoE (`64` experts = `113.2 MB`, `T=1`) | **`68.63 GB/s`** (`1.650 ms`, `25.8 µs/exp`, `src/cpu_nvfp4.goose`) | `58.1 GB/s` (C++ AVX-512 intrinsics) | **`1.18×` vs Basalt C++ AVX-512** on Ryzen 7 9800X3D (`GOOSE_THREADS=8`). Multi-token throughput is `49.5 GB/s` (`T=2`), `36.8 GB/s` (`T=4`), and `26.4 GB/s` / `752 GFLOP/s` (`T=8`), verified exact across `T=1,2,3,4,5,8` with `gather+scatter`. |
+Basalt v0.12.0 generates text faster than `llama.goose` on every workload below. `llama.goose` reads long Qwen4 prompts slightly faster.
 
-**How the `.basalt` kernels hit these numbers.** For `B=512` prefill (keeping shared memory at or below `32 KB` for Metal compatibility), a dedicated hardware async DMA queue ping-pongs `2.7 GB` of cold experts over PCIe 5.0 at `48.9 GB/s` while overlapping with hot VRAM MoE compute. MoE kernels decode two NVFP4 nibbles at a time with `unpackHalf2x16` using specialized 4-bank VRAM and 1-bank DMA cooperative-matrix passes (`18.4 KB` SMEM). Attention and recurrence use 4-warp register-`O` FlashAttention-2 (`18.5 KB` SMEM, `1.35 ms`) and 4-warp `C=32` WY-transform GDN (`6.35 ms`), alongside `BK=64` cooperative-matrix dense, router, and HC-up-mix GEMMs, a 64-workgroup split planner (`0.78 ms`), single-submit `B=512` DFlash-2 KV injection (`0.81 ms`), and a `Slot 99` final-token output head (`0.63 ms`) that removes the `B=1` tail.
+These results were measured on January 1 and 2, 2027, on an RTX 5080 with the CUDA backends of both engines, DFlash-2 drafting, and exact expert routing (`--route-prior 0`). The `llama.goose` figures come from a development build newer than v0.2.0, so the v0.2.0 release will give different results. Values are medians of three runs for Qwen4 and two runs for Inkling 2 Mini. Basalt speeds are the ones `basalt-bench` reports from one running server. `llama.goose` was measured with its CLI on the same prompts, with a new process for each run. Qwen4 answer lengths are similar for both engines, but Inkling 2 Mini answers differ in length by up to about 30%. The 32K prompts also differ slightly (33,323 tokens for Basalt and 32,768 for `llama.goose`). Inkling 2 Mini prompt reading was not compared.
+
+| Workload | `llama.goose` (tok/s) | Basalt v0.12.0 (tok/s) | `llama.goose` vs Basalt |
+| --- | ---: | ---: | ---: |
+| Qwen4 35B-A3B, conversation | `312` | **`375`** | `0.83×` |
+| Qwen4 35B-A3B, structured output | `410` | **`802`** | `0.51×` |
+| Qwen4 35B-A3B, prose | `253` | **`312`** | `0.81×` |
+| Qwen4 35B-A3B, 16K-token prompt | **`22,600`** | `20,700` | `1.09×` |
+| Qwen4 35B-A3B, 32K-token prompt | **`21,700`** | `19,900` | `1.09×` |
+| Inkling 2 Mini, conversation | `57` | **`221`** | `0.26×` |
+| Inkling 2 Mini, structured output | `111` | **`445`** | `0.25×` |
+| Inkling 2 Mini, prose | `53` | **`187`** | `0.28×` |
+
+The Qwen4 comparison is not at equal precision. `llama.goose` rounds the hyper-connection weights to INT8 where Basalt uses FP8, and when reading prompts it also rounds their inputs to INT8. On 4K to 32K prompts, the mean KL divergence from Basalt is `0.038–0.039` for `llama.goose`, against `0.013–0.016` for repeated Basalt runs. On short prompts it is `0.141` against `0.029`, and the cause of that larger gap is not yet known. The individual 32K prompt timings of the two engines overlap, so treat that lead as tentative.
+
+**Vulkan kernel design.** The timings in this section describe individual Vulkan kernels and were measured separately from the table above. For `B=512` prefill (keeping shared memory at or below `32 KB` for Metal compatibility), a dedicated hardware async DMA queue ping-pongs `2.7 GB` of cold experts over PCIe 5.0 at `48.9 GB/s` while overlapping with hot VRAM MoE compute. MoE kernels decode two NVFP4 nibbles at a time with `unpackHalf2x16` using specialized 4-bank VRAM and 1-bank DMA cooperative-matrix passes (`18.4 KB` SMEM). Attention and recurrence use 4-warp register-`O` FlashAttention-2 (`18.5 KB` SMEM, `1.35 ms`) and 4-warp `C=32` WY-transform GDN (`6.35 ms`), alongside `BK=64` cooperative-matrix dense, router, and HC-up-mix GEMMs, a 64-workgroup split planner (`0.78 ms`), single-submit `B=512` DFlash-2 KV injection (`0.81 ms`), and a `Slot 99` final-token output head (`0.63 ms`) that removes the `B=1` tail.
 
 For `B=8` decode, packed `FP16` KV caching cuts query-attention time from `1.38 ms` to `0.71 ms`. Fusing `hc_up+mix` eliminates 81 barriers, and fusing `sh_gate_up+SwiGLU+Q8` eliminates 40 dispatches while overlapping `p8_shd` with `p8_rt_plan`. Zero-SMEM 2-row/warp `moe_gu` (`2.22 ms`, `797 GB/s`), 8-row/warp `moe_dn` (`1.46 ms`), `BK=64` cooperative-matrix `gdn_qkv` (`872 GB/s`, 91% of roofline), 4-warp Split-K `hc_dn` and router passes, fused `mred+hc_combine_norm`, and a TinyLFU swap deadband handle the remaining bottlenecks. On CPU, `src/cpu_nvfp4.goose` combines zero-gather `0xC8643210` register decode, `inline fn` zero-BCE hot loops, and `par for` parallelism.
 
@@ -270,10 +274,13 @@ Model dimensions: `256×8` MoE, `C=2048`, `V=248,320`.
 | Engine | Backend | Hardware | Decode | Notes |
 | --- | --- | --- | ---: | --- |
 | `llama.goose` GPU (`B=1`) | Vulkan 1.4 (`UVec4` coalesced `PTQ1_S` + DP4A `Q8_0` + fused HC/GDN) | RTX 5080 (16 GB) | **`109.0 tok/s`** (`9.17 ms/tok`) | `13.3 GB` VRAM, `<350 MB` host RAM, zero hand-written GLSL |
-| PrismML `llama.cpp` CUDA | `llama-completion` CUDA 13.5 (`sm_120a`) | RTX 5080 (16 GB) | `110.9 tok/s` (`9.02 ms/tok`) | End-to-end completion (`llama-bench tg128`: `131.5 tok/s`) |
 | `llama.goose` GPU (`B=8` + DFlash-2) | Vulkan 1.4 + 32 KB SMEM FP32 `pups_gdn_verify_b8` + 5L `Q8_0` DFlash-2 + `candidate_selector` | RTX 5080 (16 GB) | **`70.7 tok/s`** (`94.4` GPU, `avg_accept=1.68`) | Bit-exact parity with `B=1` (1-pass exact GDN/PLE commit + `target_layers` tap) |
 
+There is currently no `llama.cpp` comparison for this model. The PrismML `llama.cpp` release tested (`prism-b12397`) cannot load this file, so the figures published here earlier could not be reproduced and were removed.
+
 ### 5. `Llama-3.2-1B-Instruct` and `SmolLM2-135M-Instruct` (GGUF and `safetensors` / MLX)
+
+The `Q4_0` GPU rows at the default context length were measured on January 1 and 2, 2027, with `llama.cpp` from PrismML release `prism-b12397`. The CPU, `Q4_K_M`, 2.3K-context, `safetensors`, MLX, and PyTorch figures are older measurements that were not repeated.
 
 #### `Llama-3.2-1B-Instruct` (`16L`, `C=2048`, `H=32/8` GQA, `H_ff=8192`, `V=128,256`)
 
@@ -281,8 +288,9 @@ Model dimensions: `256×8` MoE, `C=2048`, `V=248,320`.
 | --- | --- | --- | --- | ---: | ---: |
 | `Q4_0` (`737 MB`) | `llama.cpp` CPU | `llama-bench` AVX-512 (`-ngl 0 -t 16`) | Ryzen 7 9800X3D | `65.4 tok/s` (`15.29 ms/tok`) | `1.00×` (CPU ref) |
 | `Q4_0` (`737 MB`) | `llama.goose` CPU | 16T AVX-512 AnTT-verified `Q4_0` | Ryzen 7 9800X3D | **`73.2 tok/s`** (`13.66 ms/tok`) | **`1.12×` vs CPU** |
-| `Q4_0` (`737 MB`) | `llama.goose` GPU | Vulkan 1.4 DP4A + packed FP16 scales (`Q4_0 × Q8_1`) | RTX 5080 | **`711.3 tok/s`** (`1.406 ms/tok`) | `0.91×` vs CUDA |
-| `Q4_0` (`737 MB`) | `llama.cpp` CUDA | `llama-bench` CUDA 13.5 DP4A (`-ngl 99`) | RTX 5080 | `783.2 tok/s` (`1.277 ms/tok`) | `1.00×` (CUDA ref) |
+| `Q4_0` (`737 MB`) | `llama.goose` GPU | Vulkan 1.4 DP4A + packed FP16 scales (`Q4_0 × Q8_1`) | RTX 5080 | `665.0 tok/s` (`1.504 ms/tok`) | `1.00×` vs CUDA |
+| `Q4_0` (`737 MB`) | `llama.goose` GPU | CUDA PTX + CUDA Graphs | RTX 5080 | `504.4 tok/s` (`1.983 ms/tok`) | `0.76×` vs CUDA |
+| `Q4_0` (`737 MB`) | `llama.cpp` CUDA | `llama-bench` CUDA (`-ngl 99`) | RTX 5080 | `665.8 tok/s` (`1.502 ms/tok`) | `1.00×` (CUDA ref) |
 | `Q4_K_M` (`771 MB`) | `llama.cpp` CPU | `llama-bench` AVX-512 (`-ngl 0 -t 16`) | Ryzen 7 9800X3D | `68.8 tok/s` (`14.53 ms/tok`) | `1.00×` (CPU ref) |
 | `Q4_K_M` (`771 MB`) | `llama.goose` CPU | 16T AVX-512 (lossy `Q4_K/Q6_K -> Q4_0` repack) | Ryzen 7 9800X3D | **`76.2 tok/s`** (`13.12 ms/tok`) | **`1.11×` vs CPU** |
 | `Q4_K_M` (`771 MB`) | `llama.goose` GPU | Vulkan 1.4 `UVec4` DP4A native `Q4_K`/`Q6_K` (zero repack, 195 ms load, FP16 KV) | RTX 5080 | **`589.9 tok/s`** (`5,265 tok/s` 2.3K prefill, `395.2 tok/s` 2.3K decode) | `0.85×` vs CUDA |
@@ -295,13 +303,14 @@ Model dimensions: `256×8` MoE, `C=2048`, `V=248,320`.
 
 | Engine | Backend | Hardware | `B=1` decode (`tg128`) | vs PyTorch eager | vs PyTorch CUDA Graphs | vs `llama.cpp` |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
-| PyTorch 2.11 | CUDA Eager BF16 (`enable_gqa`) | RTX 5080 | `231.2 tok/s` (`4.325 ms/tok`) | `1.00×` | `0.66×` | `0.17×` |
-| PyTorch 2.11 | CUDA Graphs BF16 (`enable_gqa`) | RTX 5080 | `350.0 tok/s` (`2.857 ms/tok`) | `1.51×` | `1.00×` | `0.25×` |
-| `llama.goose` GPU | Vulkan 1.4 DP4A + packed FP16 scales (`Q4_0 × Q8_1`) | RTX 5080 | **`937.0 tok/s`** (peak `1,006.6`, `1.067 ms/tok`) | **`4.05×`** | **`2.68×`** | `0.68×` vs CUDA |
+| PyTorch 2.11 | CUDA Eager BF16 (`enable_gqa`) | RTX 5080 | `231.2 tok/s` (`4.325 ms/tok`) | `1.00×` | `0.66×` | `0.22×` |
+| PyTorch 2.11 | CUDA Graphs BF16 (`enable_gqa`) | RTX 5080 | `350.0 tok/s` (`2.857 ms/tok`) | `1.51×` | `1.00×` | `0.33×` |
+| `llama.goose` GPU | Vulkan 1.4 DP4A + packed FP16 scales (`Q4_0 × Q8_1`) | RTX 5080 | `1,020.8 tok/s` (`0.980 ms/tok`) | `4.42×` | `2.92×` | `0.96×` vs CUDA |
+| `llama.goose` GPU | CUDA PTX + CUDA Graphs | RTX 5080 | `773.6 tok/s` (`1.293 ms/tok`) | `3.35×` | `2.21×` | `0.73×` vs CUDA |
 | `llama.goose` GPU (`Q4_K_M`) | Vulkan 1.4 DP4A native `Q4_K`/`Q6_K` + FP16 KV (zero repack) | RTX 5080 | **`1,176.5 tok/s`** (`0.850 ms/tok`, `5,799 tok/s` prefill) | **`5.09×`** | **`3.36×`** | — |
 | `llama.cpp` CPU | `llama-bench` AVX-512 (`-ngl 0 -t 16`) | Ryzen 7 9800X3D | `1,083.3 tok/s` (`0.923 ms/tok`) | `4.69×` | `3.10×` | `1.00×` (CPU ref) |
 | `llama.goose` CPU | 16T AVX-512 AnTT-verified `Q4_0` (32-row dual-FMA + SIMD GQA) | Ryzen 7 9800X3D | **`1,196.3 tok/s`** (`0.836 ms/tok`, peak `1,206.7`) | **`5.17×`** | **`3.42×`** | **`1.10×` vs CPU** |
-| `llama.cpp` CUDA | `llama-bench` CUDA 13.5 DP4A (`-ngl 99`) | RTX 5080 | `1,375.4 tok/s` (`0.727 ms/tok`) | `5.95×` | `3.93×` | `1.00×` (CUDA ref) |
+| `llama.cpp` CUDA | `llama-bench` CUDA (`-ngl 99`) | RTX 5080 | `1,061.0 tok/s` (`0.943 ms/tok`) | `4.59×` | `3.03×` | `1.00×` (CUDA ref) |
 
 *PyTorch 2.11 runs BF16 weights, whereas `llama.goose` and `llama.cpp` run the identical `Q4_0` GGUF files. Via the native `safetensors` loader, `HuggingFaceTB/SmolLM2-135M-Instruct` BF16 runs at **`1,096 tok/s`** on RTX 5080 GPU and **`1,270 tok/s`** on 16T AVX-512 CPU.*
 
