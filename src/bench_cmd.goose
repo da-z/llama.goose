@@ -349,7 +349,7 @@ fn run_bench_cmd(
 
     // 3. Emit clean Markdown table + hardware + COMMUNITY ROW JSON
     var hdr: u8[>..] = [];
-    format(hdr, "llama-goose bench  v0.1.0  model ", model_name, "  backend ", backend);
+    format(hdr, "llama-goose bench  v0.3.0  model ", model_name, "  backend ", backend);
     print(hdr);
     print("");
     print("| test         |      t/s | accepted | draft |   ttft ms |");
@@ -389,7 +389,7 @@ fn run_bench_cmd(
         var js: u8[>..] = [];
         format(js, "{\n  \"submitter\": \"local\",\n  \"date\": ");
         bc_push_json_esc(js, date_str);
-        format(js, ",\n  \"engine\": \"llama.goose\",\n  \"engine_version\": \"0.1.0\",\n  \"preset\": \"community-1\",\n  \"model\": ");
+        format(js, ",\n  \"engine\": \"llama.goose\",\n  \"engine_version\": \"0.3.0\",\n  \"preset\": \"community-1\",\n  \"model\": ");
         bc_push_json_esc(js, model_name);
         format(js, ",\n  \"backend\": ");
         bc_push_json_esc(js, backend);

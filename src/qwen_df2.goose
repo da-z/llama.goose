@@ -8,14 +8,16 @@ import math;
 import file_io;
 import gguf;
 import basalt_fmt;
-import vk_compute from "da-z/goose-gpu@v0.2.0";
+import vk_compute from "da-z/goose-gpu@v0.3.0";
 import pups_b8_shaders from "../gpu/pups_b8";
 import qwen_df2_shaders from "../gpu/qwen_df2";
 import basalt_shaders from "../gpu/basalt";
-import tensor from "da-z/goose-tensor@v0.2.0";
+import tensor from "da-z/goose-tensor@v0.3.0";
 import dflash2_shaders from "../gpu/dflash2";
 import pups_b8_ptx from "../gpu/pups_b8_ptx";
 import qwen_df2_ptx from "../gpu/qwen_df2_ptx";
+import qwen_df2_cu_ptx from "../gpu/qwen_df2_cu_ptx";
+import basalt_cu_b8_ptx from "../gpu/basalt_cu_b8_ptx";
 import basalt_ptx from "../gpu/basalt_ptx";
 import dflash2_ptx from "../gpu/dflash2_ptx";
 
@@ -26,10 +28,16 @@ fn qdf2_pipe(vk_s: const u8[:], cu_s: const u8[:], n_ro: i64, n_rw: i64) -> i64 
 root struct QwenDf2 {
     ok: bool,
     has_selector: bool,
+    use_dvocab: bool,
     sel_fd: i64,
     vocab_size: i64,
     pred_cb_off: i64,
     succ_cb_off: i64,
+    n_dv_base: i64,
+    n_dv_cap: i64,
+    n_dv_cur: i64,
+    b_dvocab: i64,    // [n_dv_cap] u32 draft-vocab token IDs
+    b_dv_cfg: i64,    // [1] u32 host-visible active draft-vocab count
     b_tfeat: i64,     // [8 * 10240] f32 (written by target model at layers 20, 24, 28, 32, 36)
     b_df_x: i64,      // [8 * 2048] f32 (host-visible: [embed(anchor), embed(mask)*7])
     b_dyn_inj: i64,   // [2] u32 (host-visible: [inj_pos, n_acc])
@@ -50,9 +58,44 @@ root struct QwenDf2 {
     b_v_s: i64,
     b_cossin: i64,
     max_seq: i64,
-    bf16_lut: f32[>..], // [65536] O(1) BF16->F32 lookup table (replaces 30k pow() calls/step!)
-    pred_cb: u8[>..],   // [V * 512] in-RAM BF16 predecessor codebook (zero pread during decode!)
-    succ_cb: u8[>..],   // [V * 512] in-RAM BF16 successor codebook (zero pread during decode!)
+    bf16_lut: f32[>..],   // [65536] O(1) BF16->F32 lookup table (replaces 30k pow() calls/step!)
+    pred_cb: u8[>..],     // [V * 512] in-RAM BF16 predecessor codebook (zero pread during decode!)
+    succ_cb: u8[>..],     // [V * 512] in-RAM BF16 successor codebook (zero pread during decode!)
+    dvocab_ids: u32[>..], // [n_dv_cur] active draft-vocab token IDs (CPU mirror for O(1) remap)
+    in_dv_base: u8[>..],
+    in_dv_cur: u8[>..],
+    ctx_toks: u32[>..],
+}
+
+fn qdf2_sync_ctx_vocab(df: QwenDf2&, toks: const u32[:], reset: bool) {
+    if !df.ok || !df.use_dvocab { return; }
+    if reset {
+        for i in 0..df.ctx_toks.len {
+            let tid = df.ctx_toks[i] as i64;
+            if tid >= 0 && tid < df.in_dv_cur.len { df.in_dv_cur[tid] = df.in_dv_base[tid]; }
+        }
+        df.ctx_toks.resize(0, 0);
+        df.dvocab_ids.resize(df.n_dv_base, 0);
+        df.n_dv_cur = df.n_dv_base;
+    }
+    var added: u32[>..] = [];
+    let old_n = df.n_dv_cur;
+    for i in 0..toks.len {
+        let tid = toks[i] as i64;
+        if tid >= 0 && tid < df.in_dv_cur.len && df.in_dv_cur[tid] == 0 && df.n_dv_cur < df.n_dv_cap {
+            df.in_dv_cur[tid] = 1;
+            df.ctx_toks.push(toks[i]);
+            df.dvocab_ids.push(toks[i]);
+            added.push(toks[i]);
+            df.n_dv_cur = df.n_dv_cur + 1;
+        }
+    }
+    if added.len > 0 {
+        vk_upload_u32_at(df.b_dvocab, old_n * 4, added);
+    }
+    if reset || added.len > 0 {
+        vk_upload_u32(df.b_dv_cfg, [df.n_dv_cur as u32]);
+    }
 }
 
 fn qdf2_u32_1(a: u32) -> i64 { let b = vk_buf_create(4); vk_upload_u32(b, [a]); return b; }
@@ -312,6 +355,46 @@ fn qdf2_init_from_basalt(
             df.succ_cb_off = sec_off + succ_off;
         }
     }
+    let use_cu_df2: bool = vk_is_cuda() != 0 && vk_cuda_cc() >= 89 && head_is_i8;
+    df.use_dvocab = false;
+    df.n_dv_base = 0;
+    df.n_dv_cap = 0;
+    df.n_dv_cur = 0;
+    df.b_dvocab = -1;
+    df.b_dv_cfg = -1;
+    let si_dv = basalt_find_section(bf, "mtp/draft_vocab");
+    if use_cu_df2 && si_dv >= 0 && bf.sections[si_dv].bytes >= 4 {
+        df.in_dv_base.resize(V, 0);
+        df.in_dv_cur.resize(V, 0);
+        df.ctx_toks.resize(0, 0);
+        df.dvocab_ids.resize(0, 0);
+        let dv_sz = bf.sections[si_dv].bytes;
+        raw_tmp.resize(dv_sz, 0);
+        if goose_file_pread(fd, bf.sections[si_dv].offset, raw_tmp) == dv_sz {
+            let n_all = dv_sz / 4;
+            var prev: i64 = -1;
+            for i in 0..n_all {
+                let tid = rd_u32(raw_tmp, i * 4);
+                if i > 0 && tid < prev { break; } // end of sorted tier-0 base draft vocab
+                prev = tid;
+                if tid >= 0 && tid < V {
+                    df.dvocab_ids.push(tid as u32);
+                    df.in_dv_base[tid] = 1;
+                    df.in_dv_cur[tid] = 1;
+                }
+            }
+            if df.dvocab_ids.len >= 1024 {
+                df.n_dv_base = df.dvocab_ids.len;
+                df.n_dv_cap = df.n_dv_base + 1024;
+                df.n_dv_cur = df.n_dv_base;
+                df.b_dvocab = vk_buf_create(df.n_dv_cap * 4);
+                vk_upload_u32_at(df.b_dvocab, 0, df.dvocab_ids);
+                df.b_dv_cfg = vk_buf_create_host(4);
+                vk_upload_u32(df.b_dv_cfg, [df.n_dv_base as u32]);
+                df.use_dvocab = true;
+            }
+        }
+    }
     goose_file_close(fd);
 
     // Full RoPE d_h=128, theta=1e7 CosSin table
@@ -368,70 +451,92 @@ fn qdf2_init_from_basalt(
     let b_fu    = vk_buf_create(8 * 6144 * 4);
     let b_sw_q8 = vk_buf_create(8 * 1536 * 4);
     let b_sw_db = vk_buf_create(8 * 768 * 4);
-    let b_logits = vk_buf_create(8 * V * 4);
+    let lm_v_cap: i64 = if df.use_dvocab { df.n_dv_cap } else { V };
+    let b_logits = vk_buf_create(8 * lm_v_cap * 4);
     let b_pval   = vk_buf_create(8 * 64 * 16 * 4);
     let b_pidx   = vk_buf_create(8 * 64 * 16 * 4);
+    let b_part_o = if use_cu_df2 { vk_buf_create(16 * 8 * 2048 * 4) } else { -1 };
+    let b_part_ml = if use_cu_df2 { vk_buf_create(16 * 8 * 16 * 2 * 4) } else { -1 };
 
     // Record Slot 1: KV Inject (runs after target prefill or target verify accept!)
     let is_apple = goose_is_apple() != 0;
     let q8_div: u32 = if is_apple { 64 } else { 4 };
-    let p_qf = qdf2_pipe(SHADER_QDF2_QUANT_FEAT_B8, SHADER_QDF2_QUANT_FEAT_B8_PTX, 1, 2);
+    let p_qf = if use_cu_df2 { vk_pipe_create(SHADER_QDF2_CU_QUANT_FEAT_Q32_B8_PTX, 1, 2) } else { qdf2_pipe(SHADER_QDF2_QUANT_FEAT_B8, SHADER_QDF2_QUANT_FEAT_B8_PTX, 1, 2) };
     vk_pipe_bind(p_qf, [df.b_tfeat], [b_tf_q8, b_tf_db]);
-    let p_fc = if is_apple { tensor_pipe_gemm_q8_0_b8_coop() } else { qdf2_pipe(SHADER_PUPS_GEMM_Q8_0_B8, SHADER_PUPS_GEMM_Q8_0_B8_PTX, 5, 1) };
+    let p_fc = if use_cu_df2 { vk_pipe_create(SHADER_QDF2_CU_GEMM_Q8_0_DP4A_B8_PTX, 5, 1) } else if is_apple { tensor_pipe_gemm_q8_0_b8_coop() } else { qdf2_pipe(SHADER_PUPS_GEMM_Q8_0_B8, SHADER_PUPS_GEMM_Q8_0_B8_PTX, 5, 1) };
     vk_pipe_bind(p_fc, [b_tf_q8, b_tf_db, b_fc_q, b_fc_s, qdf2_u32_4(2048, 320, 0, 0)], [b_h_raw]);
-    let p_hn = qdf2_pipe(SHADER_QDF2_RMSNORM_Q8_B8, SHADER_QDF2_RMSNORM_Q8_B8_PTX, 3, 3);
+    let p_hn = if use_cu_df2 { vk_pipe_create(SHADER_QDF2_CU_RMSNORM_Q32_B8_PTX, 3, 3) } else { qdf2_pipe(SHADER_QDF2_RMSNORM_Q8_B8, SHADER_QDF2_RMSNORM_Q8_B8_PTX, 3, 3) };
     vk_pipe_bind(p_hn, [b_h_raw, b_norms, qdf2_u32_1(10 * 2048)], [b_xn, b_xn_q8, b_xn_db]);
 
     vk_cmd_select(1);
     vk_cmd_begin_reusable();
-    vk_cmd_dispatch(p_qf, 40, 8, 1); vk_cmd_barrier();
-    vk_cmd_dispatch(p_fc, 2048 / q8_div, 1, 1); vk_cmd_barrier();
+    vk_cmd_dispatch(p_qf, if use_cu_df2 { 320 } else { 40 }, 8, 1); vk_cmd_barrier();
+    vk_cmd_dispatch(p_fc, if use_cu_df2 { 256 } else { 2048 / q8_div }, 1, 1); vk_cmd_barrier();
     vk_cmd_dispatch(p_hn, 1, 8, 1); vk_cmd_barrier();
     for l in 0..L {
         let lu = l as u32;
-        let pk = qdf2_pipe(SHADER_PUPS_GEMM_Q8_0_B8, SHADER_PUPS_GEMM_Q8_0_B8_PTX, 5, 1);
+        let pk = if use_cu_df2 { vk_pipe_create(SHADER_QDF2_CU_GEMM_Q8_0_DP4A_B8_PTX, 5, 1) } else { qdf2_pipe(SHADER_PUPS_GEMM_Q8_0_B8, SHADER_PUPS_GEMM_Q8_0_B8_PTX, 5, 1) };
         vk_pipe_bind(pk, [b_xn_q8, b_xn_db, b_k_q, b_k_s, qdf2_u32_4(256, 64, lu * 256 * 128, lu * 256 * 32)], [b_k]);
-        let pv = qdf2_pipe(SHADER_PUPS_GEMM_Q8_0_B8, SHADER_PUPS_GEMM_Q8_0_B8_PTX, 5, 1);
+        let pv = if use_cu_df2 { vk_pipe_create(SHADER_QDF2_CU_GEMM_Q8_0_DP4A_B8_PTX, 5, 1) } else { qdf2_pipe(SHADER_PUPS_GEMM_Q8_0_B8, SHADER_PUPS_GEMM_Q8_0_B8_PTX, 5, 1) };
         vk_pipe_bind(pv, [b_xn_q8, b_xn_db, b_v_q, b_v_s, qdf2_u32_4(256, 64, lu * 256 * 128, lu * 256 * 32)], [b_v]);
-        let pi = qdf2_pipe(SHADER_QDF2_KV_INJECT, SHADER_QDF2_KV_INJECT_PTX, 6, 2);
+        let pi = if use_cu_df2 { vk_pipe_create(SHADER_QDF2_CU_KV_INJECT_PTX, 6, 2) } else { qdf2_pipe(SHADER_QDF2_KV_INJECT, SHADER_QDF2_KV_INJECT_PTX, 6, 2) };
         vk_pipe_bind(pi, [b_k, b_v, b_kn, b_cossin, df.b_dyn_inj, qdf2_u32_2(lu, max_seq as u32)], [df.b_k_cache, df.b_v_cache]);
-        vk_cmd_dispatch(pk, 64, 1, 1);
-        vk_cmd_dispatch(pv, 64, 1, 1); vk_cmd_barrier();
+        vk_cmd_dispatch(pk, if use_cu_df2 { 32 } else { 64 }, 1, 1);
+        vk_cmd_dispatch(pv, if use_cu_df2 { 32 } else { 64 }, 1, 1); vk_cmd_barrier();
         vk_cmd_dispatch(pi, 2, 8, 1); vk_cmd_barrier();
     }
     vk_cmd_end();
 
     // Record Slot 2: 5-Layer DFlash-2 Draft + Target LM Head + Argmax (B=8 tokens!)
-    let p_sw = qdf2_pipe(SHADER_PUPS_SILU_Q8_B8, SHADER_PUPS_SILU_Q8_B8_PTX, 3, 2);
-    vk_pipe_bind(p_sw, [b_fg, b_fu, qdf2_u32_3(1, 6144, 6144)], [b_sw_q8, b_sw_db]);
-    let p_fn = qdf2_pipe(SHADER_QDF2_RMSNORM_Q8_B8, SHADER_QDF2_RMSNORM_Q8_B8_PTX, 3, 3);
+    let p_sw = if use_cu_df2 { vk_pipe_create(SHADER_QDF2_CU_SILU_Q32_B8_PTX, 2, 2) } else { qdf2_pipe(SHADER_PUPS_SILU_Q8_B8, SHADER_PUPS_SILU_Q8_B8_PTX, 3, 2) };
+    if use_cu_df2 {
+        vk_pipe_bind(p_sw, [b_fg, b_fu], [b_sw_q8, b_sw_db]);
+    } else {
+        vk_pipe_bind(p_sw, [b_fg, b_fu, qdf2_u32_3(1, 6144, 6144)], [b_sw_q8, b_sw_db]);
+    }
+    let p_fn = if use_cu_df2 { vk_pipe_create(SHADER_QDF2_CU_RMSNORM_Q32_B8_PTX, 3, 3) } else { qdf2_pipe(SHADER_QDF2_RMSNORM_Q8_B8, SHADER_QDF2_RMSNORM_Q8_B8_PTX, 3, 3) };
     vk_pipe_bind(p_fn, [df.b_df_x, b_norms, qdf2_u32_1(11 * 2048)], [b_xn, b_xn_q8, b_xn_db]);
     var lm_use_coop = false;
     var p_lm: i64 = -1;
-    if head_is_i8 && (V % 64) == 0 {
-        p_lm = tensor_pipe_gemm_i8_b8_coop();
-        if p_lm >= 0 {
-            lm_use_coop = true;
-            vk_pipe_bind(p_lm, [b_xn, b_lm_q, b_lm_s, qdf2_u32_4(V as u32, 2048, 0, 0)], [b_logits]);
+    if use_cu_df2 {
+        if df.use_dvocab {
+            p_lm = vk_pipe_create(SHADER_QDF2_CU_HEAD_I8_DVOCAB_MMA_B8_PTX, 6, 1);
+            vk_pipe_bind(p_lm, [b_xn_q8, b_xn_db, b_lm_q, b_lm_s, df.b_dvocab, df.b_dv_cfg], [b_logits]);
+        } else {
+            p_lm = vk_pipe_create(SHADER_BASALT_CU_GEMM_I8_MMA_W4_B8_PTX, 5, 1);
+            vk_pipe_bind(p_lm, [b_xn_q8, b_xn_db, b_lm_q, b_lm_s, qdf2_u32_4(V as u32, 64, 0, 0)], [b_logits]);
+        }
+    } else {
+        if head_is_i8 && (V % 64) == 0 {
+            p_lm = tensor_pipe_gemm_i8_b8_coop();
+            if p_lm >= 0 {
+                lm_use_coop = true;
+                vk_pipe_bind(p_lm, [b_xn, b_lm_q, b_lm_s, qdf2_u32_4(V as u32, 2048, 0, 0)], [b_logits]);
+            }
+        }
+        if !lm_use_coop {
+            p_lm = if head_is_i8 {
+                tensor_pipe_gemm_i8_dp4a_b8()
+            } else {
+                qdf2_pipe(SHADER_PUPS_GEMM_Q8_0_B8, SHADER_PUPS_GEMM_Q8_0_B8_PTX, 5, 1)
+            };
+            let lm_cfg = if head_is_i8 { qdf2_u32_4(V as u32, 128, 0, 0) } else { qdf2_u32_4(V as u32, 64, 0, 0) };
+            vk_pipe_bind(p_lm, [b_xn_q8, b_xn_db, b_lm_q, b_lm_s, lm_cfg], [b_logits]);
         }
     }
-    if !lm_use_coop {
-        p_lm = if head_is_i8 {
-            tensor_pipe_gemm_i8_dp4a_b8()
-        } else {
-            qdf2_pipe(SHADER_PUPS_GEMM_Q8_0_B8, SHADER_PUPS_GEMM_Q8_0_B8_PTX, 5, 1)
-        };
-        let lm_cfg = if head_is_i8 { qdf2_u32_4(V as u32, 128, 0, 0) } else { qdf2_u32_4(V as u32, 64, 0, 0) };
-        vk_pipe_bind(p_lm, [b_xn_q8, b_xn_db, b_lm_q, b_lm_s, lm_cfg], [b_logits]);
+    let p_sel = if use_cu_df2 { vk_pipe_create(SHADER_BASALT_CU_GEMM_F16_B8_PTX, 3, 1) } else { qdf2_pipe(SHADER_PUPS_GEMM_F16_B8, SHADER_PUPS_GEMM_F16_B8_PTX, 3, 1) };
+    if use_cu_df2 {
+        vk_pipe_bind(p_sel, [b_xn, b_sel_w, qdf2_u32_3(256, 256, 0)], [df.b_sel_gate]);
+    } else {
+        vk_pipe_bind(p_sel, [b_xn, b_sel_w, qdf2_u32_5(256, 2048, 0, 1, 256)], [df.b_sel_gate]);
     }
-    let p_sel = qdf2_pipe(SHADER_PUPS_GEMM_F16_B8, SHADER_PUPS_GEMM_F16_B8_PTX, 3, 1);
-    vk_pipe_bind(p_sel, [b_xn, b_sel_w, qdf2_u32_5(256, 2048, 0, 1, 256)], [df.b_sel_gate]);
+    let b_vcfg = if df.use_dvocab { df.b_dv_cfg } else { qdf2_u32_1(V as u32) };
     let p_a1 = qdf2_pipe(SHADER_PUPS_ARGMAX_P1_B8, SHADER_PUPS_ARGMAX_P1_B8_PTX, 2, 2);
-    vk_pipe_bind(p_a1, [b_logits, qdf2_u32_1(V as u32)], [b_pval, b_pidx]);
+    vk_pipe_bind(p_a1, [b_logits, b_vcfg], [b_pval, b_pidx]);
     let p_a2 = qdf2_pipe(SHADER_PUPS_ARGMAX_P2_B8, SHADER_PUPS_ARGMAX_P2_B8_PTX, 2, 1);
     vk_pipe_bind(p_a2, [b_pval, b_pidx], [df.b_df_toks]);
     let p_t1 = qdf2_pipe(SHADER_DF2_TOPK16_P1, SHADER_DF2_TOPK16_P1_PTX, 2, 2);
-    vk_pipe_bind(p_t1, [b_logits, qdf2_u32_1(V as u32)], [b_pval, b_pidx]);
+    vk_pipe_bind(p_t1, [b_logits, b_vcfg], [b_pval, b_pidx]);
     let p_t2 = qdf2_pipe(SHADER_DF2_TOPK16_P2, SHADER_DF2_TOPK16_P2_PTX, 2, 2);
     vk_pipe_bind(p_t2, [b_pval, b_pidx], [df.b_top16_val, df.b_top16_idx]);
 
@@ -439,67 +544,91 @@ fn qdf2_init_from_basalt(
     vk_cmd_begin_reusable();
     for l in 0..L {
         let lu = l as u32;
-        let pn1 = qdf2_pipe(SHADER_QDF2_RMSNORM_Q8_B8, SHADER_QDF2_RMSNORM_Q8_B8_PTX, 3, 3);
+        let pn1 = if use_cu_df2 { vk_pipe_create(SHADER_QDF2_CU_RMSNORM_Q32_B8_PTX, 3, 3) } else { qdf2_pipe(SHADER_QDF2_RMSNORM_Q8_B8, SHADER_QDF2_RMSNORM_Q8_B8_PTX, 3, 3) };
         vk_pipe_bind(pn1, [df.b_df_x, b_norms, qdf2_u32_1(lu * 2048)], [b_xn, b_xn_q8, b_xn_db]);
-        let pq = if is_apple { tensor_pipe_gemm_q8_0_b8_coop() } else { qdf2_pipe(SHADER_PUPS_GEMM_Q8_0_B8, SHADER_PUPS_GEMM_Q8_0_B8_PTX, 5, 1) };
+        let pq = if use_cu_df2 { vk_pipe_create(SHADER_QDF2_CU_GEMM_Q8_0_DP4A_B8_PTX, 5, 1) } else if is_apple { tensor_pipe_gemm_q8_0_b8_coop() } else { qdf2_pipe(SHADER_PUPS_GEMM_Q8_0_B8, SHADER_PUPS_GEMM_Q8_0_B8_PTX, 5, 1) };
         vk_pipe_bind(pq, [b_xn_q8, b_xn_db, b_q_q, b_q_s, qdf2_u32_4(2048, 64, lu * 2048 * 128, lu * 2048 * 32)], [b_q]);
-        let pk = qdf2_pipe(SHADER_PUPS_GEMM_Q8_0_B8, SHADER_PUPS_GEMM_Q8_0_B8_PTX, 5, 1);
+        let pk = if use_cu_df2 { vk_pipe_create(SHADER_QDF2_CU_GEMM_Q8_0_DP4A_B8_PTX, 5, 1) } else { qdf2_pipe(SHADER_PUPS_GEMM_Q8_0_B8, SHADER_PUPS_GEMM_Q8_0_B8_PTX, 5, 1) };
         vk_pipe_bind(pk, [b_xn_q8, b_xn_db, b_k_q, b_k_s, qdf2_u32_4(256, 64, lu * 256 * 128, lu * 256 * 32)], [b_k]);
-        let pv = qdf2_pipe(SHADER_PUPS_GEMM_Q8_0_B8, SHADER_PUPS_GEMM_Q8_0_B8_PTX, 5, 1);
+        let pv = if use_cu_df2 { vk_pipe_create(SHADER_QDF2_CU_GEMM_Q8_0_DP4A_B8_PTX, 5, 1) } else { qdf2_pipe(SHADER_PUPS_GEMM_Q8_0_B8, SHADER_PUPS_GEMM_Q8_0_B8_PTX, 5, 1) };
         vk_pipe_bind(pv, [b_xn_q8, b_xn_db, b_v_q, b_v_s, qdf2_u32_4(256, 64, lu * 256 * 128, lu * 256 * 32)], [b_v]);
-        let pdk = qdf2_pipe(SHADER_QDF2_DRAFT_KV_B8, SHADER_QDF2_DRAFT_KV_B8_PTX, 6, 2);
+        let pdk = if use_cu_df2 { vk_pipe_create(SHADER_QDF2_CU_DRAFT_KV_B8_PTX, 6, 2) } else { qdf2_pipe(SHADER_QDF2_DRAFT_KV_B8, SHADER_QDF2_DRAFT_KV_B8_PTX, 6, 2) };
         vk_pipe_bind(pdk, [b_k, b_v, b_kn, b_cossin, df.b_dyn_drf, qdf2_u32_1(lu)], [b_kd, b_vd]);
-        let pat = qdf2_pipe(SHADER_QDF2_ATTN_B8, SHADER_QDF2_ATTN_B8_PTX, 9, 2);
-        vk_pipe_bind(pat, [b_q, b_qn, b_cossin, df.b_k_cache, df.b_v_cache, b_kd, b_vd, df.b_dyn_drf, qdf2_u32_2(lu, max_seq as u32)], [b_ao_q8, b_ao_db]);
-        let po = if is_apple { tensor_pipe_gemm_q8_0_b8_coop() } else { qdf2_pipe(SHADER_PUPS_GEMM_Q8_0_B8, SHADER_PUPS_GEMM_Q8_0_B8_PTX, 5, 1) };
+        var pat: i64 = -1;
+        var pat_r: i64 = -1;
+        if use_cu_df2 {
+            pat = vk_pipe_create(SHADER_QDF2_CU_ATTN_SPLIT_B8_PTX, 9, 2);
+            vk_pipe_bind(pat, [b_q, b_qn, b_cossin, df.b_k_cache, df.b_v_cache, b_kd, b_vd, df.b_dyn_drf, qdf2_u32_2(lu, max_seq as u32)], [b_part_o, b_part_ml]);
+            pat_r = vk_pipe_create(SHADER_QDF2_CU_ATTN_REDUCE_Q32_B8_PTX, 2, 2);
+            vk_pipe_bind(pat_r, [b_part_o, b_part_ml], [b_ao_q8, b_ao_db]);
+        } else {
+            pat = qdf2_pipe(SHADER_QDF2_ATTN_B8, SHADER_QDF2_ATTN_B8_PTX, 9, 2);
+            vk_pipe_bind(pat, [b_q, b_qn, b_cossin, df.b_k_cache, df.b_v_cache, b_kd, b_vd, df.b_dyn_drf, qdf2_u32_2(lu, max_seq as u32)], [b_ao_q8, b_ao_db]);
+        }
+        let po = if use_cu_df2 { vk_pipe_create(SHADER_QDF2_CU_GEMM_Q8_0_DP4A_B8_PTX, 5, 1) } else if is_apple { tensor_pipe_gemm_q8_0_b8_coop() } else { qdf2_pipe(SHADER_PUPS_GEMM_Q8_0_B8, SHADER_PUPS_GEMM_Q8_0_B8_PTX, 5, 1) };
         vk_pipe_bind(po, [b_ao_q8, b_ao_db, b_o_q, b_o_s, qdf2_u32_4(2048, 64, lu * 2048 * 128, lu * 2048 * 32)], [b_sub]);
-        let pkp1 = qdf2_pipe(SHADER_PUPS_GEMM_F16_B8, SHADER_PUPS_GEMM_F16_B8_PTX, 3, 1);
-        vk_pipe_bind(pkp1, [b_xn, b_kproj, qdf2_u32_5(512, 2048, (lu * 2) * 512 * 1024, 1, 512)], [b_kp]);
-        let ppre1 = qdf2_pipe(SHADER_QDF2_PRE_CONV_Q8_B8, SHADER_QDF2_PRE_CONV_Q8_B8_PTX, 4, 2);
+        let pkp1 = if use_cu_df2 { vk_pipe_create(SHADER_BASALT_CU_GEMM_F16_MMA_B8_PTX, 3, 1) } else { qdf2_pipe(SHADER_PUPS_GEMM_F16_B8, SHADER_PUPS_GEMM_F16_B8_PTX, 3, 1) };
+        if use_cu_df2 {
+            vk_pipe_bind(pkp1, [b_xn, b_kproj, qdf2_u32_3(512, 256, (lu * 2) * 512 * 256)], [b_kp]);
+        } else {
+            vk_pipe_bind(pkp1, [b_xn, b_kproj, qdf2_u32_5(512, 2048, (lu * 2) * 512 * 1024, 1, 512)], [b_kp]);
+        }
+        let ppre1 = if use_cu_df2 { vk_pipe_create(SHADER_QDF2_CU_PRE_CONV_Q32_B8_PTX, 4, 2) } else { qdf2_pipe(SHADER_QDF2_PRE_CONV_Q8_B8, SHADER_QDF2_PRE_CONV_Q8_B8_PTX, 4, 2) };
         vk_pipe_bind(ppre1, [b_xn, b_kp, b_basek, qdf2_u32_1((lu * 2) * 8192)], [b_xn_q8, b_xn_db]);
-        let pc1 = qdf2_pipe(SHADER_QDF2_DYN_CONV_ADD_B8, SHADER_QDF2_DYN_CONV_ADD_B8_PTX, 4, 1);
+        let pc1 = if use_cu_df2 { vk_pipe_create(SHADER_QDF2_CU_DYN_CONV_ADD_B8_PTX, 4, 1) } else { qdf2_pipe(SHADER_QDF2_DYN_CONV_ADD_B8, SHADER_QDF2_DYN_CONV_ADD_B8_PTX, 4, 1) };
         vk_pipe_bind(pc1, [b_sub, b_kp, b_basek, qdf2_u32_1((lu * 2) * 8192)], [df.b_df_x]);
 
-        let pn2 = qdf2_pipe(SHADER_QDF2_RMSNORM_Q8_B8, SHADER_QDF2_RMSNORM_Q8_B8_PTX, 3, 3);
+        let pn2 = if use_cu_df2 { vk_pipe_create(SHADER_QDF2_CU_RMSNORM_Q32_B8_PTX, 3, 3) } else { qdf2_pipe(SHADER_QDF2_RMSNORM_Q8_B8, SHADER_QDF2_RMSNORM_Q8_B8_PTX, 3, 3) };
         vk_pipe_bind(pn2, [df.b_df_x, b_norms, qdf2_u32_1((5 + lu) * 2048)], [b_xn, b_xn_q8, b_xn_db]);
-        let pg = if is_apple { tensor_pipe_gemm_q8_0_b8_coop() } else { qdf2_pipe(SHADER_PUPS_GEMM_Q8_0_B8, SHADER_PUPS_GEMM_Q8_0_B8_PTX, 5, 1) };
+        let pg = if use_cu_df2 { vk_pipe_create(SHADER_QDF2_CU_GEMM_Q8_0_MMA_B8_PTX, 5, 1) } else if is_apple { tensor_pipe_gemm_q8_0_b8_coop() } else { qdf2_pipe(SHADER_PUPS_GEMM_Q8_0_B8, SHADER_PUPS_GEMM_Q8_0_B8_PTX, 5, 1) };
         vk_pipe_bind(pg, [b_xn_q8, b_xn_db, b_g_q, b_g_s, qdf2_u32_4(6144, 64, lu * 6144 * 128, lu * 6144 * 32)], [b_fg]);
-        let pu = if is_apple { tensor_pipe_gemm_q8_0_b8_coop() } else { qdf2_pipe(SHADER_PUPS_GEMM_Q8_0_B8, SHADER_PUPS_GEMM_Q8_0_B8_PTX, 5, 1) };
+        let pu = if use_cu_df2 { vk_pipe_create(SHADER_QDF2_CU_GEMM_Q8_0_MMA_B8_PTX, 5, 1) } else if is_apple { tensor_pipe_gemm_q8_0_b8_coop() } else { qdf2_pipe(SHADER_PUPS_GEMM_Q8_0_B8, SHADER_PUPS_GEMM_Q8_0_B8_PTX, 5, 1) };
         vk_pipe_bind(pu, [b_xn_q8, b_xn_db, b_u_q, b_u_s, qdf2_u32_4(6144, 64, lu * 6144 * 128, lu * 6144 * 32)], [b_fu]);
-        let pd = if is_apple { tensor_pipe_gemm_q8_0_b8_coop() } else { qdf2_pipe(SHADER_PUPS_GEMM_Q8_0_B8, SHADER_PUPS_GEMM_Q8_0_B8_PTX, 5, 1) };
+        let pd = if use_cu_df2 { vk_pipe_create(SHADER_QDF2_CU_GEMM_Q8_0_DP4A_B8_PTX, 5, 1) } else if is_apple { tensor_pipe_gemm_q8_0_b8_coop() } else { qdf2_pipe(SHADER_PUPS_GEMM_Q8_0_B8, SHADER_PUPS_GEMM_Q8_0_B8_PTX, 5, 1) };
         vk_pipe_bind(pd, [b_sw_q8, b_sw_db, b_d_q, b_d_s, qdf2_u32_4(2048, 192, lu * 2048 * 384, lu * 2048 * 96)], [b_sub]);
-        let pkp2 = qdf2_pipe(SHADER_PUPS_GEMM_F16_B8, SHADER_PUPS_GEMM_F16_B8_PTX, 3, 1);
-        vk_pipe_bind(pkp2, [b_xn, b_kproj, qdf2_u32_5(512, 2048, (lu * 2 + 1) * 512 * 1024, 1, 512)], [b_kp]);
-        let ppre2 = qdf2_pipe(SHADER_QDF2_PRE_CONV_Q8_B8, SHADER_QDF2_PRE_CONV_Q8_B8_PTX, 4, 2);
+        let pkp2 = if use_cu_df2 { vk_pipe_create(SHADER_BASALT_CU_GEMM_F16_MMA_B8_PTX, 3, 1) } else { qdf2_pipe(SHADER_PUPS_GEMM_F16_B8, SHADER_PUPS_GEMM_F16_B8_PTX, 3, 1) };
+        if use_cu_df2 {
+            vk_pipe_bind(pkp2, [b_xn, b_kproj, qdf2_u32_3(512, 256, (lu * 2 + 1) * 512 * 256)], [b_kp]);
+        } else {
+            vk_pipe_bind(pkp2, [b_xn, b_kproj, qdf2_u32_5(512, 2048, (lu * 2 + 1) * 512 * 1024, 1, 512)], [b_kp]);
+        }
+        let ppre2 = if use_cu_df2 { vk_pipe_create(SHADER_QDF2_CU_PRE_CONV_Q32_B8_PTX, 4, 2) } else { qdf2_pipe(SHADER_QDF2_PRE_CONV_Q8_B8, SHADER_QDF2_PRE_CONV_Q8_B8_PTX, 4, 2) };
         vk_pipe_bind(ppre2, [b_xn, b_kp, b_basek, qdf2_u32_1((lu * 2 + 1) * 8192)], [b_xn_q8, b_xn_db]);
-        let pc2 = qdf2_pipe(SHADER_QDF2_DYN_CONV_ADD_B8, SHADER_QDF2_DYN_CONV_ADD_B8_PTX, 4, 1);
+        let pc2 = if use_cu_df2 { vk_pipe_create(SHADER_QDF2_CU_DYN_CONV_ADD_B8_PTX, 4, 1) } else { qdf2_pipe(SHADER_QDF2_DYN_CONV_ADD_B8, SHADER_QDF2_DYN_CONV_ADD_B8_PTX, 4, 1) };
         vk_pipe_bind(pc2, [b_sub, b_kp, b_basek, qdf2_u32_1((lu * 2 + 1) * 8192)], [df.b_df_x]);
 
         vk_cmd_dispatch(pn1, 1, 8, 1); vk_cmd_barrier();
-        vk_cmd_dispatch(pkp1, 128, 1, 1); vk_cmd_barrier();
+        vk_cmd_dispatch(pkp1, if use_cu_df2 { 32 } else { 128 }, 1, 1); vk_cmd_barrier();
         vk_cmd_dispatch(ppre1, 8, 8, 1); vk_cmd_barrier();
-        vk_cmd_dispatch(pq, 2048 / q8_div, 1, 1);
-        vk_cmd_dispatch(pk, 64, 1, 1);
-        vk_cmd_dispatch(pv, 64, 1, 1); vk_cmd_barrier();
+        vk_cmd_dispatch(pq, if use_cu_df2 { 256 } else { 2048 / q8_div }, 1, 1);
+        vk_cmd_dispatch(pk, if use_cu_df2 { 32 } else { 64 }, 1, 1);
+        vk_cmd_dispatch(pv, if use_cu_df2 { 32 } else { 64 }, 1, 1); vk_cmd_barrier();
         vk_cmd_dispatch(pdk, 2, 8, 1); vk_cmd_barrier();
-        vk_cmd_dispatch(pat, 16, 8, 1); vk_cmd_barrier();
-        vk_cmd_dispatch(po, 2048 / q8_div, 1, 1); vk_cmd_barrier();
+        if use_cu_df2 {
+            vk_cmd_dispatch(pat, 2, 8, 16); vk_cmd_barrier();
+            vk_cmd_dispatch(pat_r, 16, 8, 1); vk_cmd_barrier();
+        } else {
+            vk_cmd_dispatch(pat, 16, 8, 1); vk_cmd_barrier();
+        }
+        vk_cmd_dispatch(po, if use_cu_df2 { 256 } else { 2048 / q8_div }, 1, 1); vk_cmd_barrier();
         vk_cmd_dispatch(pc1, 8, 8, 1); vk_cmd_barrier();
 
         vk_cmd_dispatch(pn2, 1, 8, 1); vk_cmd_barrier();
-        vk_cmd_dispatch(pkp2, 128, 1, 1); vk_cmd_barrier();
+        vk_cmd_dispatch(pkp2, if use_cu_df2 { 32 } else { 128 }, 1, 1); vk_cmd_barrier();
         vk_cmd_dispatch(ppre2, 8, 8, 1); vk_cmd_barrier();
-        vk_cmd_dispatch(pg, 6144 / q8_div, 1, 1);
-        vk_cmd_dispatch(pu, 6144 / q8_div, 1, 1); vk_cmd_barrier();
+        vk_cmd_dispatch(pg, if use_cu_df2 { 192 } else { 6144 / q8_div }, 1, 1);
+        vk_cmd_dispatch(pu, if use_cu_df2 { 192 } else { 6144 / q8_div }, 1, 1); vk_cmd_barrier();
         vk_cmd_dispatch(p_sw, 24, 8, 1); vk_cmd_barrier();
-        vk_cmd_dispatch(pd, 2048 / q8_div, 1, 1); vk_cmd_barrier();
+        vk_cmd_dispatch(pd, if use_cu_df2 { 256 } else { 2048 / q8_div }, 1, 1); vk_cmd_barrier();
         vk_cmd_dispatch(pc2, 8, 8, 1); vk_cmd_barrier();
     }
     vk_cmd_dispatch(p_fn, 1, 8, 1); vk_cmd_barrier();
     if df.has_selector {
-        vk_cmd_dispatch(p_sel, 64, 1, 1);
+        vk_cmd_dispatch(p_sel, if use_cu_df2 { 256 } else { 64 }, 1, 1);
     }
-    if lm_use_coop {
+    if use_cu_df2 {
+        vk_cmd_dispatch(p_lm, ((lm_v_cap + 31) / 32) as u32, 1, 1); vk_cmd_barrier();
+    } else if lm_use_coop {
         vk_cmd_dispatch(p_lm, (V / 64) as u32, 1, 1); vk_cmd_barrier();
     } else {
         vk_cmd_dispatch(p_lm, ((V + 3) / 4) as u32, 1, 1); vk_cmd_barrier();
@@ -559,13 +688,18 @@ fn qdf2_record_prefill_inject_b512(
     return true;
 }
 
-// 256-rank bilinear candidate_selector path walk on CPU (~20 us, exact BF16 codebooks via pread!).
-fn qdf2_select_path(df: const QwenDf2&, anchor: u32, out_cand: u32[:]) {
+// 256-rank bilinear candidate_selector path walk on CPU (~20 us, exact BF16 codebooks + calibrated draft probs!).
+fn qdf2_select_path_probs(df: const QwenDf2&, anchor: u32, out_cand: u32[:], out_prob: f32[:]) {
     out_cand[0] = anchor;
+    out_prob[0] = 1.0;
     if !df.has_selector || df.pred_cb.len < df.vocab_size * 512 || df.vocab_size <= 0 {
         var df_toks: u32[8] = [0; 8];
         vk_download_u32(df.b_df_toks, df_toks);
-        for k in 1..8 { out_cand[k] = df_toks[k]; }
+        for k in 1..8 {
+            let raw_id = df_toks[k] as i64;
+            out_cand[k] = if df.use_dvocab && raw_id >= 0 && raw_id < df.dvocab_ids.len { df.dvocab_ids[raw_id] } else { df_toks[k] };
+            out_prob[k] = 0.8;
+        }
         return;
     }
     var top_val: f32[128] = [0.0; 128];
@@ -574,8 +708,15 @@ fn qdf2_select_path(df: const QwenDf2&, anchor: u32, out_cand: u32[:]) {
     vk_download_f32(df.b_top16_val, top_val);
     vk_download_u32(df.b_top16_idx, top_idx);
     vk_download_f32(df.b_sel_gate, gate);
+    if df.use_dvocab {
+        for i in 0..128 {
+            let di = top_idx[i] as i64;
+            if di >= 0 && di < df.dvocab_ids.len { top_idx[i] = df.dvocab_ids[di]; }
+        }
+    }
 
     var cond: f32[256] = [0.0; 256];
+    var scs: f32[16] = [0.0; 16];
     var pred: i64 = anchor as i64;
     for p in 1..8 {
         var has_pred = false;
@@ -601,12 +742,24 @@ fn qdf2_select_path(df: const QwenDf2&, anchor: u32, out_cand: u32[:]) {
                 }
             }
             let sc = top_val[p * 16 + k] + dot;
+            scs[k] = sc;
             if sc > best_sc {
                 best_sc = sc;
                 best_tok = cand as u32;
             }
         }
+        var sum_e: f32 = 0.0;
+        for k in 0..16 {
+            let d: f32 = scs[k] - best_sc;
+            if d > -20.0 { sum_e = sum_e + (exp(d as f64) as f32); }
+        }
         out_cand[p] = best_tok;
+        out_prob[p] = if sum_e > 0.0 { 1.0 / sum_e } else { 0.5 };
         pred = best_tok as i64;
     }
+}
+
+fn qdf2_select_path(df: const QwenDf2&, anchor: u32, out_cand: u32[:]) {
+    var dummy_p: f32[8] = [0.0; 8];
+    qdf2_select_path_probs(df, anchor, out_cand, dummy_p);
 }

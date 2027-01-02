@@ -286,64 +286,243 @@ fn df2_block_qk_prep_b8(
     }
 }
 
-// 7. Non-Causal Sliding-Window Attention (SWA=2048, 32 Q heads, 8 KV heads, d_h=128, B=8)
-//    Query at pos0 + t attends to ALL keys in [max(0, pos0 + t - 2047) .. pos0 + 7]!
-//    Dispatch: (32, 8, 1); wg_x = 64 (gx = h in 0..31, gy = t in 0..7)
-fn df2_attn_b8(
-    Q_in: const f32[:],    // [8 * 4096]
-    K_cache: const u32[:], // [5 * 2048 * 8 * 64]
-    V_cache: const u32[:], // [5 * 2048 * 8 * 64]
-    PosBuf: const u32[:],  // [pos0]
-    cfg: const u32[:],     // [layer]
-    Out: f32[:]            // [8 * 4096]
+// 7. Non-causal sliding-window attention (SWA=2048, 32 Q heads, 8 KV heads, d_h=128, B=8) in two steps.
+//    All 8 rows attend to [max(0, pos0 - 2040) .. pos0 + 7]: the block overwrote the ring cells before that.
+//    Each workgroup loads 64 cells once per KV head and serves 8 rows x 4 heads from shared memory.
+//    Dispatch: (8, 32, 1); wg_x = 256 (gx = KV head, gy = chunk)
+fn df2_attn_part_b8(
+    Q_in: const f32[:],      // [8 * 4096]
+    K_cache: const UVec4[:], // [5 * 2048 * 8 * 16]
+    V_cache: const UVec4[:],
+    PosBuf: const u32[:],    // [pos0]
+    cfg: const u32[:],       // [layer]
+    Part: f32[:]             // [8 * 32, 32, 132]
 ) {
-    gpu_workgroup(64, 1, 1);
-    let d2: u32 = gpu_lx();
-    let wy: u32 = d2 >> 5;
-    let lane: u32 = d2 & 31;
-    let h: u32 = gpu_wg_x();
-    let t: u32 = gpu_wg_y();
-    let g: u32 = h >> 2; // 32 / 8 = 4
-    let l: u32 = cfg[0];
+    gpu_workgroup(256, 1, 1);
+    let lx: u32 = gpu_lx();
+    let wy: u32 = lx >> 5;
+    let lane: u32 = lx & 31;
+    let g: u32 = gpu_wg_x();
+    let ch: u32 = gpu_wg_y();
     let pos0: u32 = PosBuf[0];
-    let qp: u32 = pos0 + t;
-    let lo: u32 = if qp >= 2048 { qp - 2047 } else { 0 };
-    let hi: u32 = pos0 + 7; // non-causal across the 8-token draft block!
-
-    let q_lo: f32 = Q_in[(t * 32 + h) * 128 + d2 * 2];
-    let q_hi: f32 = Q_in[(t * 32 + h) * 128 + d2 * 2 + 1];
-    let lbase: u32 = l * 2048 * 8 * 64;
-
-    var sWarp: f32[2] = [0.0; 2];
-    var run_m: f32 = -1.0e30;
-    var run_l: f32 = 0.0;
-    var out_lo: f32 = 0.0;
-    var out_hi: f32 = 0.0;
-
-    var kp: u32 = lo;
-    while kp <= hi {
-        let cell: u32 = kp & 2047;
-        let kpk: u32 = K_cache[lbase + (cell * 8 + g) * 64 + d2];
-        let vpk: u32 = V_cache[lbase + (cell * 8 + g) * 64 + d2];
-        let dot: f32 = q_lo * gpu_unpack_f16_lo(kpk) + q_hi * gpu_unpack_f16_hi(kpk);
-        let wd: f32 = gpu_subgroup_add(dot);
-        if lane == 0 { sWarp[wy] = wd; }
+    let last: u32 = pos0 + 7;
+    let lo: u32 = if pos0 > 2040 { pos0 - 2040 } else { 0 };
+    let span: u32 = 64;
+    let nc_cap: u32 = 32;
+    let t0: u32 = lo + ch * span;
+    if t0 > last { return; }
+    let nq: u32 = 32;
+    let kb0: u32 = cfg[0] * 262144;
+    var sK: u32[2048] = [0; 2048];
+    var sV: u32[2048] = [0; 2048];
+    let q0: u32 = wy + 0; let b0: u32 = q0 % 8; let h0: u32 = g * 4 + q0 / 8;
+    let qb0: u32 = if q0 < nq { (b0 * 32 + h0) * 128 } else { 0 };
+    let x00: f32 = Q_in[qb0 + lane * 2]; let x01: f32 = Q_in[qb0 + lane * 2 + 1];
+    let x02: f32 = Q_in[qb0 + 64 + lane * 2]; let x03: f32 = Q_in[qb0 + 64 + lane * 2 + 1];
+    var m0: f32 = -1.0e30; var l0: f32 = 0.0; var o00: f32 = 0.0; var o01: f32 = 0.0; var o02: f32 = 0.0; var o03: f32 = 0.0;
+    let q1: u32 = wy + 8; let b1: u32 = q1 % 8; let h1: u32 = g * 4 + q1 / 8;
+    let qb1: u32 = if q1 < nq { (b1 * 32 + h1) * 128 } else { 0 };
+    let x10: f32 = Q_in[qb1 + lane * 2]; let x11: f32 = Q_in[qb1 + lane * 2 + 1];
+    let x12: f32 = Q_in[qb1 + 64 + lane * 2]; let x13: f32 = Q_in[qb1 + 64 + lane * 2 + 1];
+    var m1: f32 = -1.0e30; var l1: f32 = 0.0; var o10: f32 = 0.0; var o11: f32 = 0.0; var o12: f32 = 0.0; var o13: f32 = 0.0;
+    let q2: u32 = wy + 16; let b2: u32 = q2 % 8; let h2: u32 = g * 4 + q2 / 8;
+    let qb2: u32 = if q2 < nq { (b2 * 32 + h2) * 128 } else { 0 };
+    let x20: f32 = Q_in[qb2 + lane * 2]; let x21: f32 = Q_in[qb2 + lane * 2 + 1];
+    let x22: f32 = Q_in[qb2 + 64 + lane * 2]; let x23: f32 = Q_in[qb2 + 64 + lane * 2 + 1];
+    var m2: f32 = -1.0e30; var l2: f32 = 0.0; var o20: f32 = 0.0; var o21: f32 = 0.0; var o22: f32 = 0.0; var o23: f32 = 0.0;
+    let q3: u32 = wy + 24; let b3: u32 = q3 % 8; let h3: u32 = g * 4 + q3 / 8;
+    let qb3: u32 = if q3 < nq { (b3 * 32 + h3) * 128 } else { 0 };
+    let x30: f32 = Q_in[qb3 + lane * 2]; let x31: f32 = Q_in[qb3 + lane * 2 + 1];
+    let x32: f32 = Q_in[qb3 + 64 + lane * 2]; let x33: f32 = Q_in[qb3 + 64 + lane * 2 + 1];
+    var m3: f32 = -1.0e30; var l3: f32 = 0.0; var o30: f32 = 0.0; var o31: f32 = 0.0; var o32: f32 = 0.0; var o33: f32 = 0.0;
+    var tile: u32 = t0;
+    while tile < t0 + span && tile <= last {
+        let cell: u32 = (tile + (lx >> 3)) & 2047;
+        let src: u32 = kb0 + (cell * 8 + g) * 16 + (lx & 7) * 2;
+        if tile + (lx >> 3) <= last {
+            let ka: UVec4 = K_cache[src]; let kb: UVec4 = K_cache[src + 1];
+            let va: UVec4 = V_cache[src]; let vb: UVec4 = V_cache[src + 1];
+            let d: u32 = lx * 8;
+            sK[d] = ka.x; sK[d + 1] = ka.y; sK[d + 2] = ka.z; sK[d + 3] = ka.w;
+            sK[d + 4] = kb.x; sK[d + 5] = kb.y; sK[d + 6] = kb.z; sK[d + 7] = kb.w;
+            sV[d] = va.x; sV[d + 1] = va.y; sV[d + 2] = va.z; sV[d + 3] = va.w;
+            sV[d + 4] = vb.x; sV[d + 5] = vb.y; sV[d + 6] = vb.z; sV[d + 7] = vb.w;
+        }
         gpu_barrier();
-
-        let sc: f32 = (sWarp[0] + sWarp[1]) * 0.08838835;
-        let new_m: f32 = if sc > run_m { sc } else { run_m };
-        let alpha: f32 = if run_l > 0.0 { exp(run_m - new_m) } else { 0.0 };
-        let p: f32 = exp(llama_softmax_shift(sc, new_m));
-        out_lo = out_lo * alpha + p * gpu_unpack_f16_lo(vpk);
-        out_hi = out_hi * alpha + p * gpu_unpack_f16_hi(vpk);
-        run_l = run_l * alpha + p;
-        run_m = new_m;
+        if q0 < nq {
+            var i: u32 = 0;
+            while i < 32 {
+                let t: u32 = tile + i;
+                if t <= last {
+                    let k0: u32 = sK[i * 64 + lane]; let k1: u32 = sK[i * 64 + 32 + lane];
+                    let v0: u32 = sV[i * 64 + lane]; let v1: u32 = sV[i * 64 + 32 + lane];
+                    let dot: f32 = x00 * gpu_unpack_f16_lo(k0) + x01 * gpu_unpack_f16_hi(k0)
+                                 + x02 * gpu_unpack_f16_lo(k1) + x03 * gpu_unpack_f16_hi(k1);
+                    let sc: f32 = gpu_subgroup_add(dot) * 0.08838835;
+                    let new_m: f32 = if sc > m0 { sc } else { m0 };
+                    let alpha: f32 = if l0 > 0.0 { exp(m0 - new_m) } else { 0.0 };
+                    let p: f32 = exp(llama_softmax_shift(sc, new_m));
+                    o00 = o00 * alpha + p * gpu_unpack_f16_lo(v0);
+                    o01 = o01 * alpha + p * gpu_unpack_f16_hi(v0);
+                    o02 = o02 * alpha + p * gpu_unpack_f16_lo(v1);
+                    o03 = o03 * alpha + p * gpu_unpack_f16_hi(v1);
+                    l0 = l0 * alpha + p;
+                    m0 = new_m;
+                }
+                i = i + 1;
+            }
+        }
+        if q1 < nq {
+            var i: u32 = 0;
+            while i < 32 {
+                let t: u32 = tile + i;
+                if t <= last {
+                    let k0: u32 = sK[i * 64 + lane]; let k1: u32 = sK[i * 64 + 32 + lane];
+                    let v0: u32 = sV[i * 64 + lane]; let v1: u32 = sV[i * 64 + 32 + lane];
+                    let dot: f32 = x10 * gpu_unpack_f16_lo(k0) + x11 * gpu_unpack_f16_hi(k0)
+                                 + x12 * gpu_unpack_f16_lo(k1) + x13 * gpu_unpack_f16_hi(k1);
+                    let sc: f32 = gpu_subgroup_add(dot) * 0.08838835;
+                    let new_m: f32 = if sc > m1 { sc } else { m1 };
+                    let alpha: f32 = if l1 > 0.0 { exp(m1 - new_m) } else { 0.0 };
+                    let p: f32 = exp(llama_softmax_shift(sc, new_m));
+                    o10 = o10 * alpha + p * gpu_unpack_f16_lo(v0);
+                    o11 = o11 * alpha + p * gpu_unpack_f16_hi(v0);
+                    o12 = o12 * alpha + p * gpu_unpack_f16_lo(v1);
+                    o13 = o13 * alpha + p * gpu_unpack_f16_hi(v1);
+                    l1 = l1 * alpha + p;
+                    m1 = new_m;
+                }
+                i = i + 1;
+            }
+        }
+        if q2 < nq {
+            var i: u32 = 0;
+            while i < 32 {
+                let t: u32 = tile + i;
+                if t <= last {
+                    let k0: u32 = sK[i * 64 + lane]; let k1: u32 = sK[i * 64 + 32 + lane];
+                    let v0: u32 = sV[i * 64 + lane]; let v1: u32 = sV[i * 64 + 32 + lane];
+                    let dot: f32 = x20 * gpu_unpack_f16_lo(k0) + x21 * gpu_unpack_f16_hi(k0)
+                                 + x22 * gpu_unpack_f16_lo(k1) + x23 * gpu_unpack_f16_hi(k1);
+                    let sc: f32 = gpu_subgroup_add(dot) * 0.08838835;
+                    let new_m: f32 = if sc > m2 { sc } else { m2 };
+                    let alpha: f32 = if l2 > 0.0 { exp(m2 - new_m) } else { 0.0 };
+                    let p: f32 = exp(llama_softmax_shift(sc, new_m));
+                    o20 = o20 * alpha + p * gpu_unpack_f16_lo(v0);
+                    o21 = o21 * alpha + p * gpu_unpack_f16_hi(v0);
+                    o22 = o22 * alpha + p * gpu_unpack_f16_lo(v1);
+                    o23 = o23 * alpha + p * gpu_unpack_f16_hi(v1);
+                    l2 = l2 * alpha + p;
+                    m2 = new_m;
+                }
+                i = i + 1;
+            }
+        }
+        if q3 < nq {
+            var i: u32 = 0;
+            while i < 32 {
+                let t: u32 = tile + i;
+                if t <= last {
+                    let k0: u32 = sK[i * 64 + lane]; let k1: u32 = sK[i * 64 + 32 + lane];
+                    let v0: u32 = sV[i * 64 + lane]; let v1: u32 = sV[i * 64 + 32 + lane];
+                    let dot: f32 = x30 * gpu_unpack_f16_lo(k0) + x31 * gpu_unpack_f16_hi(k0)
+                                 + x32 * gpu_unpack_f16_lo(k1) + x33 * gpu_unpack_f16_hi(k1);
+                    let sc: f32 = gpu_subgroup_add(dot) * 0.08838835;
+                    let new_m: f32 = if sc > m3 { sc } else { m3 };
+                    let alpha: f32 = if l3 > 0.0 { exp(m3 - new_m) } else { 0.0 };
+                    let p: f32 = exp(llama_softmax_shift(sc, new_m));
+                    o30 = o30 * alpha + p * gpu_unpack_f16_lo(v0);
+                    o31 = o31 * alpha + p * gpu_unpack_f16_hi(v0);
+                    o32 = o32 * alpha + p * gpu_unpack_f16_lo(v1);
+                    o33 = o33 * alpha + p * gpu_unpack_f16_hi(v1);
+                    l3 = l3 * alpha + p;
+                    m3 = new_m;
+                }
+                i = i + 1;
+            }
+        }
         gpu_barrier();
-        kp = kp + 1;
+        tile = tile + 32;
     }
-    let inv_l: f32 = 1.0 / run_l;
-    Out[(t * 32 + h) * 128 + d2 * 2]     = out_lo * inv_l;
-    Out[(t * 32 + h) * 128 + d2 * 2 + 1] = out_hi * inv_l;
+    if q0 < nq {
+        let pb: u32 = ((b0 * 32 + h0) * nc_cap + ch) * 132;
+        if lane == 0 { Part[pb] = m0; Part[pb + 1] = l0; }
+        Part[pb + 4 + lane * 2] = o00; Part[pb + 5 + lane * 2] = o01;
+        Part[pb + 68 + lane * 2] = o02; Part[pb + 69 + lane * 2] = o03;
+    }
+    if q1 < nq {
+        let pb: u32 = ((b1 * 32 + h1) * nc_cap + ch) * 132;
+        if lane == 0 { Part[pb] = m1; Part[pb + 1] = l1; }
+        Part[pb + 4 + lane * 2] = o10; Part[pb + 5 + lane * 2] = o11;
+        Part[pb + 68 + lane * 2] = o12; Part[pb + 69 + lane * 2] = o13;
+    }
+    if q2 < nq {
+        let pb: u32 = ((b2 * 32 + h2) * nc_cap + ch) * 132;
+        if lane == 0 { Part[pb] = m2; Part[pb + 1] = l2; }
+        Part[pb + 4 + lane * 2] = o20; Part[pb + 5 + lane * 2] = o21;
+        Part[pb + 68 + lane * 2] = o22; Part[pb + 69 + lane * 2] = o23;
+    }
+    if q3 < nq {
+        let pb: u32 = ((b3 * 32 + h3) * nc_cap + ch) * 132;
+        if lane == 0 { Part[pb] = m3; Part[pb + 1] = l3; }
+        Part[pb + 4 + lane * 2] = o30; Part[pb + 5 + lane * 2] = o31;
+        Part[pb + 68 + lane * 2] = o32; Part[pb + 69 + lane * 2] = o33;
+    }
+}
+
+//    Merge the chunks. Dispatch: (32, 8, 1); wg_x = 128 (gx = head, gy = row)
+fn df2_attn_merge_b8(
+    Part: const f32[:],
+    PosBuf: const u32[:],    // [pos0]
+    Out: f32[:]              // [8 * 4096]
+) {
+    gpu_workgroup(128, 1, 1);
+    let lx: u32 = gpu_lx();
+    let wy: u32 = lx >> 5;
+    let lane: u32 = lx & 31;
+    let h: u32 = gpu_wg_x();
+    let b: u32 = gpu_wg_y();
+    let pos0: u32 = PosBuf[0];
+    let lo: u32 = if pos0 > 2040 { pos0 - 2040 } else { 0 };
+    let nc: u32 = (pos0 + 7 - lo) / 64 + 1;
+    let pb: u32 = (b * 32 + h) * 32 * 132;
+    var sM: f32[4] = [0.0; 4];
+    var sO: f32[512] = [0.0; 512];
+    var mm: f32 = -1.0e30;
+    var i: u32 = lx;
+    while i < nc {
+        if Part[pb + i * 132 + 1] > 0.0 && Part[pb + i * 132] > mm { mm = Part[pb + i * 132]; }
+        i = i + 128;
+    }
+    let wm: f32 = gpu_subgroup_max(mm);
+    if lane == 0 { sM[wy] = wm; }
+    gpu_barrier();
+    var m_tot: f32 = -1.0e30;
+    if sM[0] > m_tot { m_tot = sM[0]; }
+    if sM[1] > m_tot { m_tot = sM[1]; }
+    if sM[2] > m_tot { m_tot = sM[2]; }
+    if sM[3] > m_tot { m_tot = sM[3]; }
+    gpu_barrier();
+    var o0: f32 = 0.0; var o1: f32 = 0.0; var o2: f32 = 0.0; var o3: f32 = 0.0; var ls: f32 = 0.0;
+    i = wy;
+    while i < nc {
+        let cb: u32 = pb + i * 132;
+        let l: f32 = Part[cb + 1];
+        if l > 0.0 {
+            let w: f32 = exp(Part[cb] - m_tot);
+            o0 = o0 + w * Part[cb + 4 + lane * 2]; o1 = o1 + w * Part[cb + 5 + lane * 2];
+            o2 = o2 + w * Part[cb + 68 + lane * 2]; o3 = o3 + w * Part[cb + 69 + lane * 2];
+            ls = ls + w * l;
+        }
+        i = i + 4;
+    }
+    if lane == 0 { sM[wy] = ls; }
+    let ob: u32 = wy * 128;
+    sO[ob + lane * 2] = o0; sO[ob + lane * 2 + 1] = o1;
+    sO[ob + 64 + lane * 2] = o2; sO[ob + 64 + lane * 2 + 1] = o3;
+    gpu_barrier();
+    let inv_l: f32 = 1.0 / (sM[0] + sM[1] + sM[2] + sM[3]);
+    Out[(b * 32 + h) * 128 + lx] = (sO[lx] + sO[128 + lx] + sO[256 + lx] + sO[384 + lx]) * inv_l;
 }
 
 // 8. Standard SwiGLU (B=8, H_ff=6912): Mid[b, i] = silu(Gate[b, i]) * Up[b, i]

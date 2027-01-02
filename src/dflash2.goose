@@ -9,7 +9,7 @@ import os;
 import math;
 import gguf;
 import safetensors;
-import vk_compute from "da-z/goose-gpu@v0.2.0";
+import vk_compute from "da-z/goose-gpu@v0.3.0";
 import puli_shaders from "../gpu/puli";
 import dflash2_shaders from "../gpu/dflash2";
 

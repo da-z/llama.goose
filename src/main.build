@@ -1,1 +1,1 @@
-c_headers = ["file_io.h", "router_sys.h", "cpu_vnni.h"];
+c_headers = ["file_io.h", "router_sys.h", "cpu_vnni.h", "cpu_doorbell.h"];

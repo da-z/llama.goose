@@ -6,7 +6,7 @@
 import std;
 import file_io;
 import honk from "da-z/honk@v0.4.1";
-import vk_compute from "da-z/goose-gpu@v0.2.0";
+import vk_compute from "da-z/goose-gpu@v0.3.0";
 
 fn srv_buf_eq(a: const u8[:], off: i64, len: i64, pat: const u8[:]) -> bool {
     if len != pat.len || off + len > a.len { return false; }

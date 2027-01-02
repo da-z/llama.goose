@@ -7,7 +7,7 @@ A clean-room, AnTT-verified LLM inference engine written in pure [Goose](https:/
 
 **Website:** [da-z.github.io/llama.goose](https://da-z.github.io/llama.goose/) · **Releases:** [github.com/da-z/llama.goose/releases](https://github.com/da-z/llama.goose/releases)
 
-`llama.goose` imports [`honk`](https://github.com/da-z/honk) (`da-z/honk@v0.4.1`) for its OpenAI-compatible HTTP/SSE server and bundled Inertia.js v3 Web UI (`--ui`), `vk_compute` from [`goose-gpu`](https://github.com/da-z/goose-gpu) (`da-z/goose-gpu@v0.2.0`) for vendor-agnostic Vulkan 1.4 and native Apple Silicon Metal compute, and `tensor` from [`goose-tensor`](https://github.com/da-z/goose-tensor) (`da-z/goose-tensor@v0.2.0`) for dual-target cooperative-matrix and DP4A GEMM kernels directly as Goose packages. The `upstream/goose-antt` and `upstream/rattle` submodules are only needed to re-run AnTT formal proofs (`goose-antt verify core`) or recompile SPIR-V and Metal MSL shaders (`goose-antt compile-gpu [--target metal]`).
+`llama.goose` imports [`honk`](https://github.com/da-z/honk) (`da-z/honk@v0.4.1`) for its OpenAI-compatible HTTP/SSE server and bundled Inertia.js v3 Web UI (`--ui`), `vk_compute` from [`goose-gpu`](https://github.com/da-z/goose-gpu) (`da-z/goose-gpu@v0.3.0`) for vendor-agnostic Vulkan 1.4 and native Apple Silicon Metal compute, and `tensor` from [`goose-tensor`](https://github.com/da-z/goose-tensor) (`da-z/goose-tensor@v0.3.0`) for dual-target cooperative-matrix and DP4A GEMM kernels directly as Goose packages. The `upstream/goose-antt` and `upstream/rattle` submodules are only needed to re-run AnTT formal proofs (`goose-antt verify core`) or recompile SPIR-V and Metal MSL shaders (`goose-antt compile-gpu [--target metal]`).
 
 ## Supported formats and backends
 
@@ -32,17 +32,17 @@ Download the latest self-contained release archive from [GitHub Releases](https:
 **Linux x86_64:**
 
 ```bash
-curl -fsSLO https://github.com/da-z/llama.goose/releases/latest/download/llama-goose-v0.2.0-linux-x86_64.tar.gz
+curl -fsSLO https://github.com/da-z/llama.goose/releases/latest/download/llama-goose-v0.3.0-linux-x86_64.tar.gz
 curl -fsSLO https://github.com/da-z/llama.goose/releases/latest/download/SHA256SUMS.txt
 sha256sum -c --ignore-missing SHA256SUMS.txt
 
-tar -xzf llama-goose-v0.2.0-linux-x86_64.tar.gz
+tar -xzf llama-goose-v0.3.0-linux-x86_64.tar.gz
 install -Dm755 llama-goose ~/.local/bin/llama-goose
 ```
 
 **Windows x86_64:**
 
-Download `llama-goose-v0.2.0-windows-x86_64.zip` from [GitHub Releases](https://github.com/da-z/llama.goose/releases/latest), extract `llama-goose.exe`, and run it directly from PowerShell or Command Prompt (`llama-goose.exe --model ... --gpu`).
+Download `llama-goose-v0.3.0-windows-x86_64.zip` from [GitHub Releases](https://github.com/da-z/llama.goose/releases/latest), extract `llama-goose.exe`, and run it directly from PowerShell or Command Prompt (`llama-goose.exe --model ... --gpu`).
 
 For GPU inference, only the standard vendor graphics driver is required (NVIDIA driver for CUDA/Vulkan, AMD Adrenalin/ROCm or Mesa RADV for HIP/Vulkan, Intel ANV for Vulkan). CPU inference (`--cpu`) requires no GPU driver.
 
@@ -198,22 +198,26 @@ Unless noted otherwise, x86/Vulkan benchmarks were measured on an **AMD Ryzen 7 
 
 For Qwen4 35B-A3B (`34.4 GB`, `40L`), the engine streams `dense_i8` (`1.42 GB`), `head_i8` (`509 MB`), `hc_fp8` (`354 MB`, repacked to per-row INT8 DP4A at load time), `dense` (`130 MB`), and `dflash2` (`294 MB` + 256-rank bilinear `candidate_selector` with `O(1)` BF16 LUT) alongside 6-bank tiered NVFP4 experts (`6,900` hot experts in VRAM via `--expert-profile`, `3,340` cold experts host-mapped over PCIe 5.0, a `64`-slot GDDR7 DMA staging bank, and GPU-side zero-copy adaptive VRAM swapping).
 
-Basalt v0.12.0 generates text faster than `llama.goose` on every workload below. `llama.goose` reads long Qwen4 prompts slightly faster.
+Basalt v0.12.0 generates text faster than `llama.goose` on every workload below. `llama.goose` reads long Qwen4 prompts faster.
 
-These results were measured on January 1 and 2, 2027, on an RTX 5080 with the CUDA backends of both engines, DFlash-2 drafting, and exact expert routing (`--route-prior 0`). The `llama.goose` figures come from a development build newer than v0.2.0, so the v0.2.0 release will give different results. Values are medians of three runs for Qwen4 and two runs for Inkling 2 Mini. Basalt speeds are the ones `basalt-bench` reports from one running server. `llama.goose` was measured with its CLI on the same prompts, with a new process for each run. Qwen4 answer lengths are similar for both engines, but Inkling 2 Mini answers differ in length by up to about 30%. The 32K prompts also differ slightly (33,323 tokens for Basalt and 32,768 for `llama.goose`). Inkling 2 Mini prompt reading was not compared.
+These results were measured with v0.3.0 on January 2, 2027, on an RTX 5080 with the CUDA backends of both engines, DFlash-2 drafting, and exact expert routing (`--route-prior 0`). Values are medians of three runs for Qwen4 and two runs for Inkling 2 Mini. Basalt speeds are the ones `basalt-bench` reports from one running server. `llama.goose` was measured with its CLI on the same prompts, with a new process for each run. Qwen4 answer lengths are similar for both engines, but Inkling 2 Mini answers can differ in length. The 32K prompts also differ slightly (33,323 tokens for Basalt and 32,768 for `llama.goose`).
 
 | Workload | `llama.goose` (tok/s) | Basalt v0.12.0 (tok/s) | `llama.goose` vs Basalt |
 | --- | ---: | ---: | ---: |
-| Qwen4 35B-A3B, conversation | `312` | **`375`** | `0.83×` |
-| Qwen4 35B-A3B, structured output | `410` | **`802`** | `0.51×` |
-| Qwen4 35B-A3B, prose | `253` | **`312`** | `0.81×` |
-| Qwen4 35B-A3B, 16K-token prompt | **`22,600`** | `20,700` | `1.09×` |
-| Qwen4 35B-A3B, 32K-token prompt | **`21,700`** | `19,900` | `1.09×` |
-| Inkling 2 Mini, conversation | `57` | **`221`** | `0.26×` |
-| Inkling 2 Mini, structured output | `111` | **`445`** | `0.25×` |
-| Inkling 2 Mini, prose | `53` | **`187`** | `0.28×` |
+| Qwen4 35B-A3B, conversation | `318` | **`375`** | `0.85×` |
+| Qwen4 35B-A3B, structured output | `604` | **`802`** | `0.75×` |
+| Qwen4 35B-A3B, prose | `267` | **`312`** | `0.86×` |
+| Qwen4 35B-A3B, 16K-token prompt | **`24,300`** | `20,700` | `1.17×` |
+| Qwen4 35B-A3B, 32K-token prompt | **`24,300`** | `19,900` | `1.22×` |
+| Inkling 2 Mini, conversation | `189` | **`221`** | `0.86×` |
+| Inkling 2 Mini, structured output | `348` | **`445`** | `0.78×` |
+| Inkling 2 Mini, prose | `148` | **`187`** | `0.79×` |
 
-The Qwen4 comparison is not at equal precision. `llama.goose` rounds the hyper-connection weights to INT8 where Basalt uses FP8, and when reading prompts it also rounds their inputs to INT8. On 4K to 32K prompts, the mean KL divergence from Basalt is `0.038–0.039` for `llama.goose`, against `0.013–0.016` for repeated Basalt runs. On short prompts it is `0.141` against `0.029`, and the cause of that larger gap is not yet known. The individual 32K prompt timings of the two engines overlap, so treat that lead as tentative.
+Inkling 2 Mini prompts are still read eight tokens at a time, at about 500 tok/s. Basalt reads them at about 10,000 tok/s, so expect a wait on long Inkling 2 Mini prompts.
+
+The Qwen4 comparison is not at equal precision. `llama.goose` rounds the hyper-connection weights to INT8 where Basalt uses FP8, and when reading prompts it also rounds their inputs to INT8. The mean KL divergence from Basalt's prompt-reading path is `0.036–0.042` on 4K to 32K prompts and `0.061–0.063` on short prompts. Basalt's own two paths (reading and generating) differ by `0.023–0.024` and `0.028` on the same texts. The next token is the same as Basalt's for 90–93% of positions, against 92–93% between Basalt's two paths.
+
+Inkling 2 Mini is at the same precision in both engines. On prompts of up to 4K tokens, the mean KL divergence from Basalt is `0.003–0.004`, against `0.001–0.003` between repeated Basalt runs. On a set of 340 exactly checkable answers (tables, counting, and sorting), Basalt gets 340 right and `llama.goose` 337. In the two of those three cases that were checked further, Basalt picks the same wrong word when given the same preceding text.
 
 **Vulkan kernel design.** The timings in this section describe individual Vulkan kernels and were measured separately from the table above. For `B=512` prefill (keeping shared memory at or below `32 KB` for Metal compatibility), a dedicated hardware async DMA queue ping-pongs `2.7 GB` of cold experts over PCIe 5.0 at `48.9 GB/s` while overlapping with hot VRAM MoE compute. MoE kernels decode two NVFP4 nibbles at a time with `unpackHalf2x16` using specialized 4-bank VRAM and 1-bank DMA cooperative-matrix passes (`18.4 KB` SMEM). Attention and recurrence use 4-warp register-`O` FlashAttention-2 (`18.5 KB` SMEM, `1.35 ms`) and 4-warp `C=32` WY-transform GDN (`6.35 ms`), alongside `BK=64` cooperative-matrix dense, router, and HC-up-mix GEMMs, a 64-workgroup split planner (`0.78 ms`), single-submit `B=512` DFlash-2 KV injection (`0.81 ms`), and a `Slot 99` final-token output head (`0.63 ms`) that removes the `B=1` tail.
 
@@ -276,6 +280,8 @@ Model dimensions: `256×8` MoE, `C=2048`, `V=248,320`.
 | `llama.goose` GPU (`B=1`) | Vulkan 1.4 (`UVec4` coalesced `PTQ1_S` + DP4A `Q8_0` + fused HC/GDN) | RTX 5080 (16 GB) | **`109.0 tok/s`** (`9.17 ms/tok`) | `13.3 GB` VRAM, `<350 MB` host RAM, zero hand-written GLSL |
 | `llama.goose` GPU (`B=8` + DFlash-2) | Vulkan 1.4 + 32 KB SMEM FP32 `pups_gdn_verify_b8` + 5L `Q8_0` DFlash-2 + `candidate_selector` | RTX 5080 (16 GB) | **`70.7 tok/s`** (`94.4` GPU, `avg_accept=1.68`) | Bit-exact parity with `B=1` (1-pass exact GDN/PLE commit + `target_layers` tap) |
 
+**Known problem:** with the file tested, this model answers `--prompt` requests with broken text, on both CUDA and Vulkan. Treat the speeds above as kernel timings until that is fixed.
+
 There is currently no `llama.cpp` comparison for this model. The PrismML `llama.cpp` release tested (`prism-b12397`) cannot load this file, so the figures published here earlier could not be reproduced and were removed.
 
 ### 5. `Llama-3.2-1B-Instruct` and `SmolLM2-135M-Instruct` (GGUF and `safetensors` / MLX)
@@ -288,9 +294,9 @@ The `Q4_0` GPU rows at the default context length were measured on January 1 and
 | --- | --- | --- | --- | ---: | ---: |
 | `Q4_0` (`737 MB`) | `llama.cpp` CPU | `llama-bench` AVX-512 (`-ngl 0 -t 16`) | Ryzen 7 9800X3D | `65.4 tok/s` (`15.29 ms/tok`) | `1.00×` (CPU ref) |
 | `Q4_0` (`737 MB`) | `llama.goose` CPU | 16T AVX-512 AnTT-verified `Q4_0` | Ryzen 7 9800X3D | **`73.2 tok/s`** (`13.66 ms/tok`) | **`1.12×` vs CPU** |
-| `Q4_0` (`737 MB`) | `llama.goose` GPU | Vulkan 1.4 DP4A + packed FP16 scales (`Q4_0 × Q8_1`) | RTX 5080 | `665.0 tok/s` (`1.504 ms/tok`) | `1.00×` vs CUDA |
-| `Q4_0` (`737 MB`) | `llama.goose` GPU | CUDA PTX + CUDA Graphs | RTX 5080 | `504.4 tok/s` (`1.983 ms/tok`) | `0.76×` vs CUDA |
-| `Q4_0` (`737 MB`) | `llama.cpp` CUDA | `llama-bench` CUDA (`-ngl 99`) | RTX 5080 | `665.8 tok/s` (`1.502 ms/tok`) | `1.00×` (CUDA ref) |
+| `Q4_0` (`737 MB`) | `llama.goose` GPU | Vulkan 1.4 DP4A + packed FP16 scales (`Q4_0 × Q8_1`) | RTX 5080 | `665.0 tok/s` (`1.504 ms/tok`) | `0.93×` vs CUDA |
+| `Q4_0` (`737 MB`) | `llama.goose` GPU | CUDA PTX + CUDA Graphs | RTX 5080 | **`734.5 tok/s`** (`1.361 ms/tok`) | **`1.03×`** vs CUDA |
+| `Q4_0` (`737 MB`) | `llama.cpp` CUDA | `llama-bench` CUDA (`-ngl 99`) | RTX 5080 | `712.4 tok/s` (`1.404 ms/tok`) | `1.00×` (CUDA ref) |
 | `Q4_K_M` (`771 MB`) | `llama.cpp` CPU | `llama-bench` AVX-512 (`-ngl 0 -t 16`) | Ryzen 7 9800X3D | `68.8 tok/s` (`14.53 ms/tok`) | `1.00×` (CPU ref) |
 | `Q4_K_M` (`771 MB`) | `llama.goose` CPU | 16T AVX-512 (lossy `Q4_K/Q6_K -> Q4_0` repack) | Ryzen 7 9800X3D | **`76.2 tok/s`** (`13.12 ms/tok`) | **`1.11×` vs CPU** |
 | `Q4_K_M` (`771 MB`) | `llama.goose` GPU | Vulkan 1.4 `UVec4` DP4A native `Q4_K`/`Q6_K` (zero repack, 195 ms load, FP16 KV) | RTX 5080 | **`589.9 tok/s`** (`5,265 tok/s` 2.3K prefill, `395.2 tok/s` 2.3K decode) | `0.85×` vs CUDA |
@@ -305,12 +311,12 @@ The `Q4_0` GPU rows at the default context length were measured on January 1 and
 | --- | --- | --- | ---: | ---: | ---: | ---: |
 | PyTorch 2.11 | CUDA Eager BF16 (`enable_gqa`) | RTX 5080 | `231.2 tok/s` (`4.325 ms/tok`) | `1.00×` | `0.66×` | `0.22×` |
 | PyTorch 2.11 | CUDA Graphs BF16 (`enable_gqa`) | RTX 5080 | `350.0 tok/s` (`2.857 ms/tok`) | `1.51×` | `1.00×` | `0.33×` |
-| `llama.goose` GPU | Vulkan 1.4 DP4A + packed FP16 scales (`Q4_0 × Q8_1`) | RTX 5080 | `1,020.8 tok/s` (`0.980 ms/tok`) | `4.42×` | `2.92×` | `0.96×` vs CUDA |
-| `llama.goose` GPU | CUDA PTX + CUDA Graphs | RTX 5080 | `773.6 tok/s` (`1.293 ms/tok`) | `3.35×` | `2.21×` | `0.73×` vs CUDA |
+| `llama.goose` GPU | Vulkan 1.4 DP4A + packed FP16 scales (`Q4_0 × Q8_1`) | RTX 5080 | `1,020.8 tok/s` (`0.980 ms/tok`) | `4.42×` | `2.92×` | `0.83×` vs CUDA |
+| `llama.goose` GPU | CUDA PTX + CUDA Graphs | RTX 5080 | `1,150.0 tok/s` (`0.870 ms/tok`) | `4.97×` | `3.29×` | `0.94×` vs CUDA |
 | `llama.goose` GPU (`Q4_K_M`) | Vulkan 1.4 DP4A native `Q4_K`/`Q6_K` + FP16 KV (zero repack) | RTX 5080 | **`1,176.5 tok/s`** (`0.850 ms/tok`, `5,799 tok/s` prefill) | **`5.09×`** | **`3.36×`** | — |
 | `llama.cpp` CPU | `llama-bench` AVX-512 (`-ngl 0 -t 16`) | Ryzen 7 9800X3D | `1,083.3 tok/s` (`0.923 ms/tok`) | `4.69×` | `3.10×` | `1.00×` (CPU ref) |
 | `llama.goose` CPU | 16T AVX-512 AnTT-verified `Q4_0` (32-row dual-FMA + SIMD GQA) | Ryzen 7 9800X3D | **`1,196.3 tok/s`** (`0.836 ms/tok`, peak `1,206.7`) | **`5.17×`** | **`3.42×`** | **`1.10×` vs CPU** |
-| `llama.cpp` CUDA | `llama-bench` CUDA (`-ngl 99`) | RTX 5080 | `1,061.0 tok/s` (`0.943 ms/tok`) | `4.59×` | `3.03×` | `1.00×` (CUDA ref) |
+| `llama.cpp` CUDA | `llama-bench` CUDA (`-ngl 99`) | RTX 5080 | `1,228.6 tok/s` (`0.814 ms/tok`) | `5.31×` | `3.51×` | `1.00×` (CUDA ref) |
 
 *PyTorch 2.11 runs BF16 weights, whereas `llama.goose` and `llama.cpp` run the identical `Q4_0` GGUF files. Via the native `safetensors` loader, `HuggingFaceTB/SmolLM2-135M-Instruct` BF16 runs at **`1,096 tok/s`** on RTX 5080 GPU and **`1,270 tok/s`** on 16T AVX-512 CPU.*
 

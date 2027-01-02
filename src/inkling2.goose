@@ -12,12 +12,14 @@ import std;
 import os;
 import math;
 import file_io;
+import gpu_check;
 import gguf;
 import basalt_fmt;
+import bpe_tok;
 import basalt;
 import server;
 import honk from "da-z/honk@v0.4.1";
-import vk_compute from "da-z/goose-gpu@v0.2.0";
+import vk_compute from "da-z/goose-gpu@v0.3.0";
 import inkling2_shaders from "../gpu/inkling2";
 import inkling2_ptx from "../gpu/inkling2_ptx";
 import inkling2_b8_shaders from "../gpu/inkling2_b8";
@@ -25,6 +27,8 @@ import inkling2_b8_ptx from "../gpu/inkling2_b8_ptx";
 import inkling2_fp4_ptx from "../gpu/inkling2_fp4_ptx";
 import ink2_df2_shaders from "../gpu/ink2_df2";
 import ink2_df2_ptx from "../gpu/ink2_df2_ptx";
+import dflash2_shaders from "../gpu/dflash2";
+import dflash2_ptx from "../gpu/dflash2_ptx";
 import inkling2_hip from "../gpu/inkling2_hip";
 import inkling2_b8_hip from "../gpu/inkling2_b8_hip";
 import ink2_df2_hip from "../gpu/ink2_df2_hip";
@@ -337,9 +341,129 @@ fn ink2_embed_lookup_bf16(emb_bf16: const u8[:], tok: u32, C: i64, out: f32[:]) 
     }
 }
 
+// A failed GPU step leaves the caches and expert slots unknown, so stop; a router then reports the worker's exit.
+fn ink2_gpu_lost() -> i64 {
+    print("llama.goose [inkling2]: a GPU step failed; stopping");
+    vk_shutdown();
+    return 1;
+}
+
+// Moves often used experts from RAM to VRAM between rounds. `heat` is a decayed count of visits that needed an expert.
+root struct Ink2Placer {
+    heat: f32[>..],
+    seen: u32[>..],        // use counts at the last look
+    free_bank: u32[>..],   // empty host slots
+    free_slot: u32[>..],
+    swaps: i64,
+    ram_reads: i64,        // visits that read an expert over PCIe
+    pending: bool          // copies are still running
+}
+
+// Starts up to `max_n` swaps and updates `slot_map`. The caller uploads the map and waits for the copies before the next
+// verify. A swap costs about one PCIe read of an expert, so it must promise to save more than one.
+fn ink2_place_experts(
+    pl: Ink2Placer&, uses: const u32[:], slot_map: u32[:], bufs: const i64[:], blob_bytes: i64, max_n: i64
+) -> bool {
+    let n = uses.len;
+    for i in 0..n {
+        if (slot_map[i] >> 16) >= 4 { pl.ram_reads = pl.ram_reads + ((uses[i] - pl.seen[i]) as i64); }
+        pl.heat[i] = pl.heat[i] * 0.98 + ((uses[i] - pl.seen[i]) as f32);
+        pl.seen[i] = uses[i];
+    }
+    var pairs: u32[96] = [0; 96];
+    var k: i64 = 0;
+    while k < max_n && k < 16 && k < pl.free_bank.len {
+        var hot: i64 = -1;
+        var cool: i64 = -1;
+        for i in 0..n {
+            if (slot_map[i] >> 16) >= 4 {
+                if hot < 0 || pl.heat[i] > pl.heat[hot] { hot = i; }
+            } else if cool < 0 || pl.heat[i] < pl.heat[cool] { cool = i; }
+        }
+        if hot < 0 || cool < 0 || pl.heat[hot] < pl.heat[cool] + 1.5 { break; }
+        let v = slot_map[cool];
+        let h = slot_map[hot];
+        let p = k * 6;
+        pairs[p] = bufs[v >> 16] as u32; pairs[p + 1] = v & 65535;
+        pairs[p + 2] = bufs[h >> 16] as u32; pairs[p + 3] = h & 65535;
+        pairs[p + 4] = bufs[pl.free_bank[k]] as u32; pairs[p + 5] = pl.free_slot[k];
+        slot_map[hot] = v;
+        slot_map[cool] = (pl.free_bank[k] << 16) | pl.free_slot[k];
+        pl.free_bank[k] = h >> 16;
+        pl.free_slot[k] = h & 65535;
+        k = k + 1;
+    }
+    if k == 0 { return true; }
+    pl.swaps = pl.swaps + k;
+    pl.pending = true;
+    return vk_dma_swap_start(pairs, k, blob_bytes) == 0;
+}
+
+root struct Ink2Selector {
+    ok: bool,
+    V: i64,
+    pred: u8[>..],   // BF16 [V, 256]
+    succ: u8[>..],   // BF16 [V, 256]
+    lut: f32[>..]    // BF16 bits -> f32
+}
+
+// Walks the block greedily: score = drafter logit + sum_r pred[prev][r] * gate[r] * succ[cand][r].
+// `prob` is the chosen token's share among its position's 16 candidates, after the model's soft cap of 30.
+fn ink2_select_path(
+    sel: const Ink2Selector&, anchor: u32, top_val: const f32[:], top_idx: const u32[:], gate: const f32[:],
+    cand: u32[:], prob: f32[:]
+) {
+    cand[0] = anchor;
+    prob[0] = 1.0;
+    var cond: f32[256] = [0.0; 256];
+    var sc: f32[16] = [0.0; 16];
+    var prev: i64 = anchor as i64;
+    for p in 1..8 {
+        for r in 0..256 {
+            let q = (prev * 256 + r) * 2;
+            cond[r] = if prev < sel.V { sel.lut[(sel.pred[q] as i64) | ((sel.pred[q + 1] as i64) << 8)] * gate[p * 256 + r] } else { 0.0 };
+        }
+        var best: i64 = 0;
+        for k in 0..16 {
+            let id = top_idx[p * 16 + k] as i64;
+            var dot: f32 = 0.0;
+            if id < sel.V {
+                for r in 0..256 {
+                    let q = (id * 256 + r) * 2;
+                    dot = dot + cond[r] * sel.lut[(sel.succ[q] as i64) | ((sel.succ[q + 1] as i64) << 8)];
+                }
+            }
+            sc[k] = top_val[p * 16 + k] + dot;
+            if sc[k] > sc[best] { best = k; }
+        }
+        let top = tanh((sc[best] / 30.0) as f64) * 30.0;
+        var sum: f64 = 0.0;
+        for k in 0..16 { sum = sum + exp(tanh((sc[k] / 30.0) as f64) * 30.0 - top); }
+        cand[p] = top_idx[p * 16 + best];
+        prob[p] = (1.0 / sum) as f32;
+        prev = cand[p] as i64;
+    }
+}
+
+// Window width with the most expected tokens per unit of time.
+fn ink2_pick_rows(prob: const f32[:], draft_ns: f64, ver_ns: const f64[:]) -> i64 {
+    var best: i64 = 1;
+    var keep: f64 = 1.0;
+    var want: f64 = 1.0;
+    var best_rate: f64 = 1.0 / (draft_ns + ver_ns[1]);
+    for n in 2..9 {
+        keep = keep * (prob[n - 1] as f64);
+        want = want + keep;
+        let rate = want / (draft_ns + ver_ns[n]);
+        if rate > best_rate { best_rate = rate; best = n; }
+    }
+    return best;
+}
+
 fn run_inkling2_gpu(
     model_path: const u8[:], user_prompt: const u8[:], has_prompt: bool,
-    n_gen_in: i64, max_seq_in: i64, use_dflash_req: bool, do_profile: bool, serve_port: i64, route_prior: f32
+    n_gen_in: i64, max_seq_in: i64, use_dflash_req: bool, do_profile: bool, serve_port: i64, route_prior: f32,
+    prof_path: const u8[:], has_prof: bool
 ) -> i64 {
     let t_start = clock_ns();
     let fd = goose_file_open(model_path);
@@ -400,13 +524,18 @@ fn run_inkling2_gpu(
     var tok_off: i64[>..] = [];
     var tok_len: i64[>..] = [];
     bsl_parse_vocab_json(vocab_raw, V, tok_off, tok_len);
-    var tok_idx = BslTokIndex {
-        ready: false, hm: 0, ht_id: [], dec_buf: [], dec_off: [], dec_len: []
+    var bpe = BpeTok {
+        split: BPE_SPLIT_O200K, bytes: [], off: [], len: [], special: [], max_special: 0, id_ht: [],
+        mrg_key: [], mrg_rank: [], mrg_id: []
     };
-    bsl_build_tok_index(vocab_raw, tok_off, tok_len, tok_idx);
+    if !bsl_load_tokenizer(fd, bf, vocab_raw, tok_off, tok_len, bpe) {
+        print("llama.goose [inkling2]: missing or unreadable tokenizer sections (merges.txt, token_type.json)");
+        goose_file_close(fd);
+        return 1;
+    }
 
     if vk_init_cuda() != 0 {
-        print("llama.goose [inkling2]: vk_init failed");
+        print("llama.goose [inkling2]: no usable GPU backend");
         goose_file_close(fd);
         return 1;
     }
@@ -663,7 +792,7 @@ fn run_inkling2_gpu(
     let _ = ink2_find_tensor(bf.meta_raw, tensors_pos, "output.weight", t_off, t_bytes, t_tid);
     ink2_upload_lm_head_q8(fd, gguf_base, t_off, V, C, b_lm_q8, b_lm_sc);
 
-    // 4. Allocate KV-cache (packed 2xF16: 40 SWA visits * 1024 + 8 Full visits * max_seq) & 16-slot Conv rings
+    // 4. Allocate KV-cache (packed 2xF16: 40 SWA visits * 1032 + 8 Full visits * max_seq) & 16-slot Conv rings
     var visit_layer: i64[48] = [0; 48];
     var visit_pass: i64[48] = [0; 48];
     var vi: i64 = 0;
@@ -677,7 +806,8 @@ fn run_inkling2_gpu(
     var visit_kv_cap: u32[48] = [0; 48];
     var kv_u32_cursor: i64 = 0;
     for v in 0..48 {
-        let cap = if ink2_is_full_layer(visit_layer[v]) { max_seq } else { 1024 };
+        // A window writes 8 rows before any of them attends, so the 1,024-cell sliding ring needs 7 spare cells.
+        let cap = if ink2_is_full_layer(visit_layer[v]) { max_seq } else { 1032 };
         visit_kv_base[v] = kv_u32_cursor as u32;
         visit_kv_cap[v] = cap as u32;
         kv_u32_cursor = kv_u32_cursor + cap * 8 * 64;
@@ -816,8 +946,8 @@ fn run_inkling2_gpu(
     }
 
     // 5. 6-Bank Tiered NVFP4 Expert Pool (3,072 experts * 4,478,992 B = 13.76 GB)
-    //    Core-first placement: 100% of core layers 6..17 (1,536 experts, visited 3x/token = 75% of visits!)
-    //    go into VRAM first, then remaining VRAM slots are spread evenly across prelude 0..5 & coda 18..23!
+    //    VRAM holds the most used experts according to the usage profile. Without a profile, core layers 6..17
+    //    (visited 3x per token) go first and the remaining slots are spread evenly over the other layers.
     let blob_bytes: i64 = 4478992;
     let total_exp: i64 = L * 128; // 3072
     let pc_base: i64 = if max_seq <= 8192 { 120 } else if max_seq <= 16384 { 108 } else if max_seq <= 32768 { 96 } else { 48 };
@@ -825,13 +955,23 @@ fn run_inkling2_gpu(
     let n_hot: i64 = 12 * 128 + 12 * pc_hot_per_layer; // e.g. 2592 VRAM experts (11.1 GiB) + 2.3 GiB dense/KV/DF2 = 13.4 GiB (zero spill on 16 GB!)
     let vram_per_bank: i64 = n_hot / 4;
     let cold_total: i64 = total_exp - n_hot;
+    // CUDA keeps 8 empty host slots per host bank, so experts can trade places between RAM and VRAM while the GPU works.
+    let can_swap = use_df2 && vk_is_cuda() != 0 && cold_total > 0;
+    let n_spare: i64 = if can_swap { 8 } else { 0 };
     let host_b4: i64 = (cold_total + 1) / 2;
     let host_b5: i64 = cold_total - host_b4;
 
     var bank_bufs: i64[6] = [-1; 6];
     for b in 0..4 { bank_bufs[b] = vk_buf_create(vram_per_bank * blob_bytes); }
-    bank_bufs[4] = vk_buf_create_host(if host_b4 > 0 { host_b4 * blob_bytes } else { 4096 });
-    bank_bufs[5] = vk_buf_create_host(if host_b5 > 0 { host_b5 * blob_bytes } else { 4096 });
+    bank_bufs[4] = vk_buf_create_host(if host_b4 > 0 { (host_b4 + n_spare) * blob_bytes } else { 4096 });
+    bank_bufs[5] = vk_buf_create_host(if host_b5 > 0 { (host_b5 + n_spare) * blob_bytes } else { 4096 });
+
+    if vk_failed() != 0 {
+        var em: u8[>..] = [];
+        format(em, "llama.goose [inkling2]: not enough free GPU memory or RAM (", (n_hot * blob_bytes) / 1048576, " MiB of GPU memory for experts alone). Close other GPU programs or lower --max-seq.");
+        print(em);
+        goose_file_close(fd); vk_shutdown(); return 1;
+    }
 
     var slot_map: u32[>..] = [];
     slot_map.resize(total_exp, 0);
@@ -844,12 +984,36 @@ fn run_inkling2_gpu(
     var hot_assigned: i64 = 0;
     var cold_assigned: i64 = 0;
 
+    // Profile: 20-byte header, then `(eid << 16) | layer` u32s, most used first.
+    var prof_hot: u8[>..] = []; prof_hot.resize(total_exp, 0);
+    var prof_ok = false;
+    let pfd = goose_open_profile(model_path, if has_prof { prof_path } else { "" }, "inkling2-24x128.prof");
+    if pfd >= 0 {
+        var pbuf: u8[>..] = []; pbuf.resize(20 + total_exp * 4, 0);
+        let got = goose_file_pread(pfd, 0, pbuf);
+        goose_file_close(pfd);
+        var marked: i64 = 0;
+        if got == pbuf.len && rd_u32(pbuf, 4) == L && rd_u32(pbuf, 8) == 128 {
+            for rank in 0..total_exp {
+                let pv = rd_u32(pbuf, 20 + rank * 4);
+                let lyr = pv & 65535;
+                let eid = pv >> 16;
+                if marked < n_hot && lyr < L && eid < 128 && prof_hot[lyr * 128 + eid] == 0 {
+                    prof_hot[lyr * 128 + eid] = 1;
+                    marked = marked + 1;
+                }
+            }
+        }
+        prof_ok = marked == n_hot;
+        if !prof_ok { print("llama.goose [inkling2]: ignoring an expert profile that does not match this model"); }
+    }
+
     for l in 0..L {
         let loff = exp_base + bf.exp_layers[l].offset;
         let is_core = (l >= 6 && l < 18);
         for e in 0..128 {
             let gid = l * 128 + e;
-            let go_vram = (is_core || e < pc_hot_per_layer) && hot_assigned < n_hot;
+            let go_vram = if prof_ok { prof_hot[gid] != 0 } else { (is_core || e < pc_hot_per_layer) && hot_assigned < n_hot };
             var bk: i64 = 0;
             if go_vram {
                 bk = hot_assigned / vram_per_bank;
@@ -881,11 +1045,38 @@ fn run_inkling2_gpu(
     vk_upload_u32(b_pair_lut, pair_cpu);
 
     if use_df2 {
+        // Candidate selector: re-ranks each position's 16 best tokens given the token drafted before it.
+        // The top-16 kernels have no HIP build, so HIP keeps the plain argmax drafts.
+        var sel = Ink2Selector { ok: false, V: V, pred: [], succ: [], lut: [] };
+        var sel_w: u32[>..] = [];
+        if vk_is_hip() == 0 && ink2_find_tensor(bf.meta_raw, tensors_pos, "dflash2.selector.hidden.weight", t_off, t_bytes, t_tid) && t_bytes == 256 * C * 2 {
+            let sfd = goose_file_open(model_path);
+            let _ = ink2_append_bf16_as_f16(sfd, gguf_base, t_off, 256 * C, sel_w);
+            sel.pred.resize(V * 512, 0);
+            sel.succ.resize(V * 512, 0);
+            sel.ok = ink2_find_tensor(bf.meta_raw, tensors_pos, "dflash2.selector.pred", t_off, t_bytes, t_tid) && t_bytes == V * 512
+                && goose_file_pread(sfd, gguf_base + t_off, sel.pred) == V * 512
+                && ink2_find_tensor(bf.meta_raw, tensors_pos, "dflash2.selector.succ", t_off, t_bytes, t_tid) && t_bytes == V * 512
+                && goose_file_pread(sfd, gguf_base + t_off, sel.succ) == V * 512;
+            goose_file_close(sfd);
+            sel.lut.resize(65536, 0.0);
+            for u in 0..65536 { sel.lut[u] = ink2_bf16_to_f32((u & 255) as u8, (u >> 8) as u8); }
+        }
+
         // ====================================================================
         // Batched B=8 Target Verify (Slot 1) + Embedded 5-Layer DFlash-2 (Slots 2 & 3)
         // ====================================================================
         let b8_emb_in     = vk_buf_create(8 * C * 4);
-        let b8_pos        = vk_buf_create(4);
+        let b8_pos        = vk_buf_create(8); // [pos0, rows]
+        let b8_full_chunks: i64 = if max_seq > 33 * 128 { (max_seq + 127) / 128 } else { 33 };
+        let b8_att_part   = vk_buf_create(8 * 24 * b8_full_chunks * 132 * 4);
+        // Relative bias by distance, so one distance is one 64-byte read
+        var rel_by_dist: f32[>..] = []; rel_by_dist.resize(L * 1024 * 16, 0.0);
+        for l in 0..L { for r in 0..16 { for d in 0..1024 {
+            rel_by_dist[(l * 1024 + d) * 16 + r] = rel_tbl_cpu[(l * 16 + r) * 1024 + d];
+        } } }
+        let b_rel_by_dist = vk_buf_create(rel_by_dist.len * 4);
+        vk_upload_f32(b_rel_by_dist, rel_by_dist);
         let b8_states     = vk_buf_create(9 * 8 * C * 4);
         let b8_loop_msgs  = vk_buf_create(48 * 8 * C * 4);
         let b8_mix        = vk_buf_create(3 * 8 * C * 4);
@@ -906,7 +1097,6 @@ fn run_inkling2_gpu(
         let b8_q_out      = vk_buf_create(8 * 3072 * 4);
         let b8_r_out      = vk_buf_create(8 * 384 * 4);
         let b8_sink_out   = vk_buf_create(8 * 24 * 4);
-        let b8_att_out    = vk_buf_create(8 * 3072 * 4);
         let b8_att_q8     = vk_buf_create(8 * (3072 / 4) * 4);
         let b8_att_d      = vk_buf_create(8 * (3072 / 16) * 4);
         let b8_o_out      = vk_buf_create(8 * C * 4);
@@ -928,7 +1118,6 @@ fn run_inkling2_gpu(
         let b8_ffn_f16    = vk_buf_create(8 * 288 * 16);
         let b8_mid_f16    = vk_buf_create(64 * 144 * 16);
         let b8_dn_part    = vk_buf_create(64 * C * 4);
-        let b8_moe_out    = vk_buf_create(8 * C * 4);
         let b8_taps       = vk_buf_create(8 * 9216 * 4);
         let b8_taps_q8    = vk_buf_create(8 * (9216 / 4) * 4);
         let b8_taps_d     = vk_buf_create(8 * (9216 / 16) * 4);
@@ -950,6 +1139,7 @@ fn run_inkling2_gpu(
         let df_q          = vk_buf_create(8 * 4096 * 4);
         let df_qr         = vk_buf_create(8 * 4096 * 4);
         let df_k          = vk_buf_create(8 * 1024 * 4);
+        let df_att_part   = vk_buf_create(8 * 32 * 32 * 132 * 4);
         let df_v          = vk_buf_create(8 * 1024 * 4);
         let df_att        = vk_buf_create(8 * 4096 * 4);
         let df_att_q8     = vk_buf_create(8 * (4096 / 4) * 4);
@@ -970,9 +1160,6 @@ fn run_inkling2_gpu(
         let p8_qx3 = ink2_pipe(SHADER_INK2_QUANT_Q8_16, SHADER_INK2_QUANT_Q8_16_PTX, SHADER_INK2_QUANT_Q8_16_HIP, 2, 2);
         vk_pipe_bind(p8_qx3, [b8_xq, c8_qx3], [b8_xq_q8, b8_xq_d]);
 
-        let c8_qat = bsl_u32_4(8 * 3072, 0, 0, 0);
-        let p8_qat = ink2_pipe(SHADER_INK2_QUANT_Q8_16, SHADER_INK2_QUANT_Q8_16_PTX, SHADER_INK2_QUANT_Q8_16_HIP, 2, 2);
-        vk_pipe_bind(p8_qat, [b8_att_out, c8_qat], [b8_att_q8, b8_att_d]);
 
         let c8_qfn = bsl_u32_4(8 * 2304, 0, 0, 0);
         let p8_qfn = ink2_pipe(SHADER_INK2_QUANT_Q8_16, SHADER_INK2_QUANT_Q8_16_PTX, SHADER_INK2_QUANT_Q8_16_HIP, 2, 2);
@@ -982,7 +1169,7 @@ fn run_inkling2_gpu(
         let p8_qmd = ink2_pipe(SHADER_INK2_QUANT_Q8_16, SHADER_INK2_QUANT_Q8_16_PTX, SHADER_INK2_QUANT_Q8_16_HIP, 2, 2);
         vk_pipe_bind(p8_qmd, [b8_moe_mid, c8_qmd], [b8_mid_q8, b8_mid_d]);
 
-        let use_fp4_cu = vk_cuda_cc() >= 120;
+        let use_fp4_cu = vk_cuda_cc() == 120; // the PTX target sm_120a loads on no other version
         var p8_pf16: i64 = -1;
         var p8_pmf16: i64 = -1;
         if use_fp4_cu {
@@ -1006,11 +1193,15 @@ fn run_inkling2_gpu(
         let p8_rt_sel = ink2_pipe(SHADER_INK2_ROUTER_SELECT_B8, SHADER_INK2_ROUTER_SELECT_B8_PTX, SHADER_INK2_ROUTER_SELECT_B8_HIP, 2, 2);
         vk_pipe_bind(p8_rt_sel, [b8_rt_sc, b8_rt_bs], [b8_top_ids, b8_top_w]);
 
-        let p8_moe_plan = ink2_pipe(SHADER_INK2_MOE_PLAN_B8, SHADER_INK2_MOE_PLAN_B8_PTX, SHADER_INK2_MOE_PLAN_B8_HIP, 1, 4);
-        vk_pipe_bind(p8_moe_plan, [b8_top_ids], [b8_uniq_n, b8_uniq_eid, b8_uniq_cnt, b8_uniq_bk]);
+        let b8_uses = vk_buf_create(total_exp * 4);
+        var uses_now: u32[>..] = []; uses_now.resize(total_exp, 0);
+        vk_upload_u32(b8_uses, uses_now);
+        var p8_moe_plan: i64[24] = [-1; 24];
+        for l in 0..L {
+            p8_moe_plan[l] = ink2_pipe(SHADER_INK2_MOE_PLAN_B8, SHADER_INK2_MOE_PLAN_B8_PTX, SHADER_INK2_MOE_PLAN_B8_HIP, 3, 5);
+            vk_pipe_bind(p8_moe_plan[l], [b8_top_ids, b8_pos, bsl_u32_1(l as u32)], [b8_uniq_n, b8_uniq_eid, b8_uniq_cnt, b8_uniq_bk, b8_uses]);
+        }
 
-        let p8_moe_red = ink2_pipe(SHADER_INK2_MOE_REDUCE_B8, SHADER_INK2_MOE_REDUCE_B8_PTX, SHADER_INK2_MOE_REDUCE_B8_HIP, 1, 1);
-        vk_pipe_bind(p8_moe_red, [b8_dn_part], [b8_moe_out]);
 
         for l in 0..L {
             let full = ink2_is_full_layer(l);
@@ -1021,10 +1212,10 @@ fn run_inkling2_gpu(
             p8_router[l] = ink2_pipe(SHADER_INK2_ROUTER_SCORES_B8, SHADER_INK2_ROUTER_SCORES_B8_PTX, SHADER_INK2_ROUTER_SCORES_B8_HIP, 5, 2);
             vk_pipe_bind(p8_router[l], [b8_ffn_in, b_router, b_bias, b_slot_map, rt_cfg], [b8_rt_sc, b8_rt_bs]);
             if use_fp4_cu {
-                p8_moe_gu[l] = vk_pipe_create(SHADER_INK2_MOE_FP4_GU_B8_PTX, 14, 1);
-                vk_pipe_bind(p8_moe_gu[l], [b8_ffn_f16, b8_uniq_n, b8_uniq_eid, b8_uniq_cnt, b8_uniq_bk, b_slot_map, bank_bufs[0], bank_bufs[1], bank_bufs[2], bank_bufs[3], bank_bufs[4], bank_bufs[5], b_ue4m3, rt_cfg], [b8_moe_gu_out]);
-                p8_moe_dn[l] = vk_pipe_create(SHADER_INK2_MOE_FP4_DN_B8_PTX, 15, 1);
-                vk_pipe_bind(p8_moe_dn[l], [b8_mid_f16, b8_top_w, b8_uniq_n, b8_uniq_eid, b8_uniq_cnt, b8_uniq_bk, b_slot_map, bank_bufs[0], bank_bufs[1], bank_bufs[2], bank_bufs[3], bank_bufs[4], bank_bufs[5], b_ue4m3, rt_cfg], [b8_dn_part]);
+                p8_moe_gu[l] = vk_pipe_create(SHADER_INK2_MOE_FP4_GU_B8_PTX, 13, 1);
+                vk_pipe_bind(p8_moe_gu[l], [b8_ffn_f16, b8_uniq_n, b8_uniq_eid, b8_uniq_cnt, b8_uniq_bk, b_slot_map, bank_bufs[0], bank_bufs[1], bank_bufs[2], bank_bufs[3], bank_bufs[4], bank_bufs[5], rt_cfg], [b8_moe_gu_out]);
+                p8_moe_dn[l] = vk_pipe_create(SHADER_INK2_MOE_FP4_DN_B8_PTX, 14, 1);
+                vk_pipe_bind(p8_moe_dn[l], [b8_mid_f16, b8_top_w, b8_uniq_n, b8_uniq_eid, b8_uniq_cnt, b8_uniq_bk, b_slot_map, bank_bufs[0], bank_bufs[1], bank_bufs[2], bank_bufs[3], bank_bufs[4], bank_bufs[5], rt_cfg], [b8_dn_part]);
             } else {
                 p8_moe_gu[l] = ink2_pipe(SHADER_INK2_MOE_NVFP4_GU_B8, SHADER_INK2_MOE_NVFP4_GU_B8_PTX, SHADER_INK2_MOE_NVFP4_GU_B8_HIP, 16, 1);
                 vk_pipe_bind(p8_moe_gu[l], [b8_ffn_q8, b8_ffn_d, b8_uniq_n, b8_uniq_eid, b8_uniq_cnt, b8_uniq_bk, b_slot_map, bank_bufs[0], bank_bufs[1], bank_bufs[2], bank_bufs[3], bank_bufs[4], bank_bufs[5], b_ue4m3, b_pair_lut, rt_cfg], [b8_moe_mid]);
@@ -1086,8 +1277,8 @@ fn run_inkling2_gpu(
                 p8_cp_c[ci] = ink2_pipe(SHADER_INK2_CTRL_PAIR_B8, SHADER_INK2_CTRL_PAIR_B8_PTX, SHADER_INK2_CTRL_PAIR_B8_HIP, 3, 1);
                 vk_pipe_bind(p8_cp_c[ci], [b8_mix, b8_loop_msgs, c_cp], [b8_ctrl_pair[cs]]);
 
-                let c_dn = bsl_u32_5(64, 4608, c_down[ci], 4608, 64);
-                p8_dn_c[ci] = ink2_pipe(SHADER_INK2_GEMM_F16_B8, SHADER_INK2_GEMM_F16_B8_PTX, SHADER_INK2_GEMM_F16_B8_HIP, 3, 1);
+                let c_dn = bsl_u32_1(c_down[ci] / 4);
+                p8_dn_c[ci] = ink2_pipe(SHADER_INK2_CTRL_DOWN_B8, SHADER_INK2_CTRL_DOWN_B8_PTX, SHADER_INK2_CTRL_DOWN_B8_HIP, 3, 1);
                 vk_pipe_bind(p8_dn_c[ci], [b8_ctrl_pair[cs], b_ctrl_f16, c_dn], [b8_ctrl_z[cs]]);
 
                 let c_gn = bsl_u32_5(2304, 64, c_gain[ci], 64, 2304);
@@ -1124,6 +1315,7 @@ fn run_inkling2_gpu(
 
         var prof_ap: i64 = -1;
         var prof_ad: i64 = -1;
+        var prof_at: i64 = -1;
         var prof_pc: i64 = -1;
         for v in 0..48 {
             if v == 24 {
@@ -1197,7 +1389,7 @@ fn run_inkling2_gpu(
                 let cl = l - 6;
                 for s in 0..3 { vk_cmd_dispatch(p8_cp_c[cl * 4 + s], 8, 1, 1); }
                 vk_cmd_barrier();
-                for s in 0..3 { vk_cmd_dispatch(p8_dn_c[cl * 4 + s], 16, 1, 1); }
+                for s in 0..3 { vk_cmd_dispatch(p8_dn_c[cl * 4 + s], 64, 1, 1); }
                 vk_cmd_barrier();
                 for s in 0..3 {
                     vk_cmd_dispatch(p8_gn_c[cl * 4 + s], 576, 1, 1);
@@ -1227,17 +1419,20 @@ fn run_inkling2_gpu(
             let p_ap = ink2_pipe(SHADER_INK2_ATTN_PREP_B8, SHADER_INK2_ATTN_PREP_B8_PTX, SHADER_INK2_ATTN_PREP_B8_HIP, 7, 7);
             vk_pipe_bind(p_ap, [b8_y_proj, b_k_conv, b_v_conv, b_q_clip, b_r_clip, b8_pos, c_ap],
                                [b_k_ring, b_v_ring, b_k_cache, b_v_cache, b8_q_out, b8_r_out, b8_sink_out]);
-            vk_cmd_dispatch(p_ap, 8, 1, 1);
+            vk_cmd_dispatch(p_ap, 8, 8, 1);
             vk_cmd_barrier();
 
-            let c_ad = bsl_u32_4(l as u32, is_full_u, visit_kv_cap[v], visit_kv_base[v]);
-            let p_ad = ink2_pipe(SHADER_INK2_ATTN_DECODE_B8, SHADER_INK2_ATTN_DECODE_B8_PTX, SHADER_INK2_ATTN_DECODE_B8_HIP, 9, 1);
-            vk_pipe_bind(p_ad, [b8_q_out, b8_r_out, b8_sink_out, b8_y_proj, b_rel_tbl, b_k_cache, b_v_cache, b8_pos, c_ad], [b8_att_out]);
+            let nc_cap: u32 = if full { b8_full_chunks as u32 } else { 33 };
+            let c_ad = bsl_u32_5(l as u32, is_full_u, visit_kv_cap[v], visit_kv_base[v] / 4, nc_cap);
+            let p_at = ink2_pipe(SHADER_INK2_ATTN_PART_B8, SHADER_INK2_ATTN_PART_B8_PTX, SHADER_INK2_ATTN_PART_B8_HIP, 7, 1);
+            vk_pipe_bind(p_at, [b8_q_out, b8_r_out, b_rel_by_dist, b_k_cache, b_v_cache, b8_pos, c_ad], [b8_att_part]);
+            vk_cmd_dispatch(p_at, 8, nc_cap, 1);
+            vk_cmd_barrier();
+            let p_ad = ink2_pipe(SHADER_INK2_ATTN_MERGE_B8, SHADER_INK2_ATTN_MERGE_B8_PTX, SHADER_INK2_ATTN_MERGE_B8_HIP, 5, 2);
+            vk_pipe_bind(p_ad, [b8_att_part, b8_sink_out, b8_y_proj, b8_pos, c_ad], [b8_att_q8, b8_att_d]);
             vk_cmd_dispatch(p_ad, 24, 8, 1);
             vk_cmd_barrier();
 
-            vk_cmd_dispatch(p8_qat, 768, 1, 1);
-            vk_cmd_barrier();
             vk_cmd_dispatch(p8_po_l[l], 576, 1, 1);
             vk_cmd_barrier();
 
@@ -1245,9 +1440,9 @@ fn run_inkling2_gpu(
             let c_pc1 = bsl_u32_5(l as u32, v as u32, add_m, b_hid, 8);
             let p_pc1 = ink2_pipe(SHADER_INK2_POST_CONV_B8, SHADER_INK2_POST_CONV_B8_PTX, SHADER_INK2_POST_CONV_B8_HIP, 4, 2);
             vk_pipe_bind(p_pc1, [b8_o_out, b_att_pc, b8_pos, c_pc1], [b_a_ring, b8_states]);
-            vk_cmd_dispatch(p_pc1, 9, 1, 1);
+            vk_cmd_dispatch(p_pc1, 9, 8, 1);
             vk_cmd_barrier();
-            if v == 47 { prof_ap = p_ap; prof_ad = p_ad; prof_pc = p_pc1; }
+            if v == 47 { prof_ap = p_ap; prof_at = p_at; prof_ad = p_ad; prof_pc = p_pc1; }
 
             var fslots: u32[5] = [0; 5];
             var fn_cnt: i64 = 0;
@@ -1272,7 +1467,7 @@ fn run_inkling2_gpu(
                 let ci = (l - 6) * 4 + 3;
                 vk_cmd_dispatch(p8_cp_c[ci], 8, 1, 1);
                 vk_cmd_barrier();
-                vk_cmd_dispatch(p8_dn_c[ci], 16, 1, 1);
+                vk_cmd_dispatch(p8_dn_c[ci], 64, 1, 1);
                 vk_cmd_barrier();
                 vk_cmd_dispatch(p8_gn_c[ci], 576, 1, 1);
                 vk_cmd_dispatch(p8_fg_c[ci], 576, 1, 1);
@@ -1281,28 +1476,25 @@ fn run_inkling2_gpu(
                 vk_cmd_barrier();
             }
 
-            vk_cmd_dispatch(p8_router[l], 32, 1, 1);
+            vk_cmd_dispatch(p8_router[l], 128, 1, 1);
             if use_fp4_cu { vk_cmd_dispatch(p8_pf16, 1, 8, 1); }
             else { vk_cmd_dispatch(p8_qfn, 576, 1, 1); }
             vk_cmd_barrier();
             vk_cmd_dispatch(p8_rt_sel, 8, 1, 1);
             vk_cmd_barrier();
-            vk_cmd_dispatch(p8_moe_plan, 1, 1, 1);
+            vk_cmd_dispatch(p8_moe_plan[l], 1, 1, 1);
             vk_cmd_barrier();
-            vk_cmd_dispatch(p8_moe_gu[l], 288, 64, if use_fp4_cu { 2 } else { 1 });
+            if use_fp4_cu { vk_cmd_dispatch(p8_moe_gu[l], 36, 64, 2); } else { vk_cmd_dispatch(p8_moe_gu[l], 288, 64, 1); }
             vk_cmd_barrier();
             if use_fp4_cu { vk_cmd_dispatch(p8_pmf16, 1, 64, 1); }
             else { vk_cmd_dispatch(p8_qmd, 2304, 1, 1); }
             vk_cmd_barrier();
-            vk_cmd_dispatch(p8_moe_dn[l], 576, 64, 1);
+            vk_cmd_dispatch(p8_moe_dn[l], if use_fp4_cu { 72 } else { 576 }, 64, 1);
             vk_cmd_barrier();
-            vk_cmd_dispatch(p8_moe_red, 9, 8, 1);
-            vk_cmd_barrier();
-
             let c_pc2 = bsl_u32_5(l as u32, v as u32, 1, 8, out_slot);
-            let p_pc2 = ink2_pipe(SHADER_INK2_POST_CONV_B8, SHADER_INK2_POST_CONV_B8_PTX, SHADER_INK2_POST_CONV_B8_HIP, 4, 2);
-            vk_pipe_bind(p_pc2, [b8_moe_out, b_ffn_pc, b8_pos, c_pc2], [b_f_ring, b8_states]);
-            vk_cmd_dispatch(p_pc2, 9, 1, 1);
+            let p_pc2 = ink2_pipe(SHADER_INK2_MOE_POST_B8, SHADER_INK2_MOE_POST_B8_PTX, SHADER_INK2_MOE_POST_B8_HIP, 4, 2);
+            vk_pipe_bind(p_pc2, [b8_dn_part, b_ffn_pc, b8_pos, c_pc2], [b_f_ring, b8_states]);
+            vk_cmd_dispatch(p_pc2, 9, 8, 1);
             vk_cmd_barrier();
 
             if boundary {
@@ -1464,8 +1656,12 @@ fn run_inkling2_gpu(
             vk_cmd_dispatch(p_qkp, 8, 40, 1);
             vk_cmd_barrier();
 
-            let p_dat = ink2_pipe(SHADER_DF2_ATTN_B8, SHADER_DF2_ATTN_B8_PTX, SHADER_DF2_ATTN_B8_HIP, 5, 1);
-            vk_pipe_bind(p_dat, [df_qr, b_df2_k_cache, b_df2_v_cache, df_pos, c_qkp], [df_att]);
+            let p_dap = ink2_pipe(SHADER_DF2_ATTN_PART_B8, SHADER_DF2_ATTN_PART_B8_PTX, SHADER_DF2_ATTN_PART_B8_HIP, 5, 1);
+            vk_pipe_bind(p_dap, [df_qr, b_df2_k_cache, b_df2_v_cache, df_pos, c_qkp], [df_att_part]);
+            vk_cmd_dispatch(p_dap, 8, 32, 1);
+            vk_cmd_barrier();
+            let p_dat = ink2_pipe(SHADER_DF2_ATTN_MERGE_B8, SHADER_DF2_ATTN_MERGE_B8_PTX, SHADER_DF2_ATTN_MERGE_B8_HIP, 2, 1);
+            vk_pipe_bind(p_dat, [df_att_part, df_pos], [df_att]);
             vk_cmd_dispatch(p_dat, 32, 8, 1);
             vk_cmd_barrier();
 
@@ -1534,14 +1730,39 @@ fn run_inkling2_gpu(
         let p_df_lmh = ink2_pipe(SHADER_INK2_GEMM_Q8_B8, SHADER_INK2_GEMM_Q8_B8_PTX, SHADER_INK2_GEMM_Q8_B8_HIP, 5, 1);
         vk_pipe_bind(p_df_lmh, [df_x_q8, df_x_d, b_lm_q8, b_lm_sc, c8_lmh], [b8_logits]);
         vk_cmd_dispatch(p_df_lmh, ((V + 3) / 4) as u32, 1, 1);
-        vk_cmd_barrier();
-        vk_cmd_dispatch(p8_am1, 64, 8, 1);
-        vk_cmd_barrier();
-        vk_cmd_dispatch(p8_am2, 8, 1, 1);
+        let b_sel_gate = vk_buf_create(8 * 256 * 4);
+        let b_top_val  = vk_buf_create(8 * 16 * 4);
+        let b_top_idx  = vk_buf_create(8 * 16 * 4);
+        if sel.ok {
+            let b_sel_w = vk_buf_create(sel_w.len * 4);
+            vk_upload_u32(b_sel_w, sel_w);
+            let p_sg = ink2_pipe(SHADER_INK2_GEMM_F16_B8, SHADER_INK2_GEMM_F16_B8_PTX, SHADER_INK2_GEMM_F16_B8_HIP, 3, 1);
+            vk_pipe_bind(p_sg, [df_xn, b_sel_w, bsl_u32_5(256, C as u32, 0, C as u32, 256)], [b_sel_gate]);
+            vk_cmd_dispatch(p_sg, 64, 1, 1);
+            vk_cmd_barrier();
+            let b_part_val = vk_buf_create(8 * 256 * 4);
+            let b_part_idx = vk_buf_create(8 * 256 * 4);
+            let p_t1 = ink2_pipe(SHADER_DF2_TOPK16_P1, SHADER_DF2_TOPK16_P1_PTX, "", 2, 2);
+            vk_pipe_bind(p_t1, [b8_logits, bsl_u32_1(V as u32)], [b_part_val, b_part_idx]);
+            let p_t2 = ink2_pipe(SHADER_DF2_TOPK16_P2, SHADER_DF2_TOPK16_P2_PTX, "", 2, 2);
+            vk_pipe_bind(p_t2, [b_part_val, b_part_idx], [b_top_val, b_top_idx]);
+            vk_cmd_dispatch(p_t1, 64, 8, 1);
+            vk_cmd_barrier();
+            vk_cmd_dispatch(p_t2, 1, 8, 1);
+        } else {
+            vk_cmd_barrier();
+            vk_cmd_dispatch(p8_am1, 64, 8, 1);
+            vk_cmd_barrier();
+            vk_cmd_dispatch(p8_am2, 8, 1, 1);
+        }
         vk_cmd_end();
 
         let load_ms = (clock_ns() - t_start) / 1000000;
         var lm_msg: u8[>..] = [];
+    if vk_failed() != 0 {
+        print("llama.goose [inkling2]: GPU setup failed, most likely for lack of GPU memory. Close other GPU programs or lower --max-seq.");
+        vk_shutdown(); return 1;
+    }
         format(lm_msg, "llama.goose [inkling2]: loaded in ", load_ms, " ms (24L/48V + DFlash-2 5L, NVFP4 ", n_hot, "/", total_exp, " VRAM experts, max_seq=", max_seq, ")");
         print(lm_msg);
 
@@ -1565,7 +1786,24 @@ fn run_inkling2_gpu(
         var emb_one: f32[>..] = []; emb_one.resize(C, 0.0);
         var tok_b8: u32[8] = [0; 8];
         var draft_b8: u32[8] = [0; 8];
+        var placer = Ink2Placer { heat: [], seen: [], free_bank: [], free_slot: [], swaps: 0, ram_reads: 0, pending: false };
+        placer.heat.resize(total_exp, 0.0);
+        placer.seen.resize(total_exp, 0);
+        for i in 0..n_spare {
+            placer.free_bank.push(4); placer.free_slot.push((host_b4 + i) as u32);
+            placer.free_bank.push(5); placer.free_slot.push((host_b5 + i) as u32);
+        }
+        let swap_max = goose_env_i64("LG_INK_SWAPS", 8);
         var cand_b8: u32[8] = [0; 8];
+        var cand_p: f32[8] = [0.8; 8];
+        var top_val: f32[128] = [0.0; 128];
+        var top_idx: u32[128] = [0; 128];
+        var sel_gate: f32[>..] = []; sel_gate.resize(8 * 256, 0.0);
+        let rows_env = goose_env_i64("LG_INK_ROWS", 0);
+        let force_rows: i64 = if rows_env > 8 { 8 } else { rows_env };
+        // Running verify time per window width, seeded with an RTX 5080's ratios and corrected as windows run
+        var ver_ns: f64[9] = [0.0; 9];
+        for n in 1..9 { ver_ns[n] = 1.0e6 * (12.0 + 2.0 * (n as f64)); }
         var prompt: u32[>..] = [];
 
         while true {
@@ -1586,7 +1824,7 @@ fn run_inkling2_gpu(
                     let ml = srv_msgs.lens[mi];
                     if !effort_emitted && r != 0 {
                         prompt.push(200002); prompt.push(200004);
-                        bsl_encode_prompt_idx(tok_idx, eff_str, prompt);
+                        bpe_encode(bpe, eff_str, prompt);
                         prompt.push(200010);
                         effort_emitted = true;
                     }
@@ -1595,13 +1833,13 @@ fn run_inkling2_gpu(
                     else if r == 2 { prompt.push(200001); }
                     else { prompt.push(200003); }
                     prompt.push(200004);
-                    bsl_encode_prompt_idx(tok_idx, srv_msgs.text[mo..(mo + ml)], prompt);
+                    bpe_encode(bpe, srv_msgs.text[mo..(mo + ml)], prompt);
                     prompt.push(200010);
                     if r == 2 { prompt.push(200006); }
                 }
                 if !effort_emitted {
                     prompt.push(200002); prompt.push(200004);
-                    bsl_encode_prompt_idx(tok_idx, eff_str, prompt);
+                    bpe_encode(bpe, eff_str, prompt);
                     prompt.push(200010);
                 }
                 prompt.push(200001);
@@ -1609,20 +1847,30 @@ fn run_inkling2_gpu(
                 srv_trim_prompt(prompt, max_seq - 64);
                 n_gen = srv_req_max;
             } else {
-                prompt.push(200002); prompt.push(200004);
-                bsl_encode_prompt_idx(tok_idx, "Thinking effort level: 0", prompt);
-                prompt.push(200010);
-                prompt.push(200000); prompt.push(200004);
-                if has_prompt { bsl_encode_prompt_idx(tok_idx, user_prompt, prompt); }
-                else { bsl_encode_prompt_idx(tok_idx, "Explain how gravity works in two sentences.", prompt); }
-                prompt.push(200010);
-                prompt.push(200001); prompt.push(200004);
+                var tf_tmp: u32[>..] = []; tf_tmp.resize(max_seq, 0);
+                let tf_cnt = goose_load_tokens_file(tf_tmp, V);
+                if tf_cnt < 0 { vk_shutdown(); return 1; }
+                if tf_cnt > 0 {
+                    for i in 0..tf_cnt { prompt.push(tf_tmp[i]); }
+                } else {
+                    prompt.push(200002); prompt.push(200004);
+                    bpe_encode(bpe, "Thinking effort level: 0", prompt);
+                    prompt.push(200010);
+                    prompt.push(200000); prompt.push(200004);
+                    if has_prompt { bpe_encode(bpe, user_prompt, prompt); }
+                    else { bpe_encode(bpe, "Explain how gravity works in two sentences.", prompt); }
+                    prompt.push(200010);
+                    prompt.push(200001); prompt.push(200004);
+                }
             }
 
             // 1. Batched B=8 Prompt Prefill + DFlash-2 Context Commit
             let t_pf0 = clock_ns();
             var pos: i64 = 0;
             var anchor: u32 = 0;
+            let score_from = goose_score_from();
+            var score_rows: f32[>..] = [];
+            if score_from > 0 { score_rows.resize(8 * V, 0.0); }
             while pos < prompt.len {
                 let cnt = if pos + 8 <= prompt.len { 8 } else { prompt.len - pos };
                 for b in 0..8 {
@@ -1631,19 +1879,39 @@ fn run_inkling2_gpu(
                     for i in 0..C { emb_b8[b * C + i] = emb_one[i]; }
                 }
                 vk_upload_f32(b8_emb_in, emb_b8);
-                vk_upload_u32(b8_pos, [pos as u32]);
-                vk_cmd_select(1); let _ = vk_cmd_resubmit_timed();
-                vk_cmd_select(4); let _ = vk_cmd_resubmit_timed();
+                vk_upload_u32(b8_pos, [pos as u32, cnt as u32]);
+                if placer.pending { placer.pending = false; if vk_dma_swap_wait() != 0 { return ink2_gpu_lost(); } }
+                vk_cmd_select(1); let pf_v1 = vk_cmd_resubmit_timed();
+                vk_cmd_select(4); let pf_v2 = vk_cmd_resubmit_timed();
                 vk_upload_u32(df_pos, [pos as u32, cnt as u32]);
                 vk_cmd_select(2);
-                let _ = vk_cmd_resubmit_timed();
+                let pf_c = vk_cmd_resubmit_timed();
+                if pf_v1 < 0.0 || pf_v2 < 0.0 || pf_c < 0.0 { return ink2_gpu_lost(); }
+                if can_swap {
+                    vk_download_u32(b8_uses, uses_now);
+                    if !ink2_place_experts(placer, uses_now, slot_map, bank_bufs, blob_bytes, swap_max) { return ink2_gpu_lost(); }
+                    if placer.pending { vk_upload_u32(b_slot_map, slot_map); }
+                }
+                if score_from > 0 && pos + cnt > score_from {
+                    vk_download_f32(b8_logits, score_rows);
+                    for b in 0..cnt {
+                        if pos + b < score_from || pos + b + 1 >= prompt.len { continue; }
+                        if goose_score_write(pos + b, prompt[pos + b + 1], score_rows[b * V .. (b + 1) * V]) == 0 {
+                            print("llama.goose: writing --score-out failed");
+                            vk_shutdown(); return 1;
+                        }
+                    }
+                }
                 if pos + cnt == prompt.len {
                     vk_download_u32(b8_out_tok, tok_b8);
+                    gpu_stop_if_failed(false);
                     anchor = tok_b8[cnt - 1];
                 }
                 pos = pos + cnt;
             }
             let pf_ms = (clock_ns() - t_pf0) / 1000000;
+            placer.ram_reads = 0;   // report the answer's numbers only
+            placer.swaps = 0;
 
             // 2. DFlash-2 Speculative Decode Loop (draft 7 -> verify 8 -> accept 1..8 -> commit taps)
             let t_dec0 = clock_ns();
@@ -1669,6 +1937,7 @@ fn run_inkling2_gpu(
             var sum_draft_ns: f64 = 0.0;
             var sum_ver_ns: f64 = 0.0;
             var sum_cmt_ns: f64 = 0.0;
+            var sum_rows: i64 = 0;
             while gen_toks.len < n_gen && !hit_eos && pos + 8 < max_seq {
                 if serve_port > 0 && !srv.stream_alive { break; }
                 // Draft 7 tokens from anchor at `pos`
@@ -1678,27 +1947,45 @@ fn run_inkling2_gpu(
                 vk_cmd_select(3);
                 let dt_d = vk_cmd_resubmit_timed();
                 sum_draft_ns = sum_draft_ns + dt_d;
-                vk_download_u32(b8_out_tok, draft_b8);
+                if sel.ok {
+                    vk_download_f32(b_top_val, top_val);
+                    vk_download_u32(b_top_idx, top_idx);
+                    vk_download_f32(b_sel_gate, sel_gate);
+                    ink2_select_path(sel, anchor, top_val, top_idx, sel_gate, cand_b8, cand_p);
+                } else {
+                    vk_download_u32(b8_out_tok, draft_b8);
+                    gpu_stop_if_failed(false);
+                    cand_b8[0] = anchor;
+                    for b in 1..8 { cand_b8[b] = draft_b8[b]; }
+                }
+                let rows = if force_rows > 0 { force_rows } else { ink2_pick_rows(cand_p, dt_d, ver_ns) };
 
-                // Verify [anchor, draft[1..7]] in Slot 1
-                cand_b8[0] = anchor;
-                for b in 1..8 { cand_b8[b] = draft_b8[b]; }
+                // Verify [anchor, draft[1..rows-1]] in Slots 1 and 4
                 for b in 0..8 {
                     ink2_embed_lookup_bf16(emb_bf16, cand_b8[b], C, emb_one);
                     for i in 0..C { emb_b8[b * C + i] = emb_one[i]; }
                 }
                 vk_upload_f32(b8_emb_in, emb_b8);
-                vk_upload_u32(b8_pos, [pos as u32]);
+                vk_upload_u32(b8_pos, [pos as u32, rows as u32]);
+                if placer.pending { placer.pending = false; if vk_dma_swap_wait() != 0 { return ink2_gpu_lost(); } }
                 vk_cmd_select(1); let dt_v1 = vk_cmd_resubmit_timed();
                 vk_cmd_select(4); let dt_v2 = vk_cmd_resubmit_timed();
                 let dt_v = dt_v1 + dt_v2;
                 sum_ver_ns = sum_ver_ns + dt_v;
+                sum_rows = sum_rows + rows;
+                ver_ns[rows] = ver_ns[rows] + (dt_v - ver_ns[rows]) * 0.1;
                 vk_download_u32(b8_out_tok, tok_b8);
-                if dt_d < 0.0 || dt_v1 < 0.0 || dt_v2 < 0.0 { break; }
+                gpu_stop_if_failed(false);
+                if can_swap {
+                    vk_download_u32(b8_uses, uses_now);
+                    if !ink2_place_experts(placer, uses_now, slot_map, bank_bufs, blob_bytes, swap_max) { return ink2_gpu_lost(); }
+                    if placer.pending { vk_upload_u32(b_slot_map, slot_map); }
+                }
+                if dt_d < 0.0 || dt_v1 < 0.0 || dt_v2 < 0.0 { return ink2_gpu_lost(); }
 
-                // Greedy verification: compare tok_b8[0..6] against cand_b8[1..7]
+                // Greedy verification: compare each row's token against the next draft
                 var n_acc: i64 = 1;
-                for b in 0..7 {
+                for b in 0..(rows - 1) {
                     if tok_b8[b] == cand_b8[b + 1] {
                         n_acc = n_acc + 1;
                     } else {
@@ -1712,7 +1999,7 @@ fn run_inkling2_gpu(
                 vk_cmd_select(2);
                 let dt_c = vk_cmd_resubmit_timed();
                 sum_cmt_ns = sum_cmt_ns + dt_c;
-                if dt_c < 0.0 { break; }
+                if dt_c < 0.0 { return ink2_gpu_lost(); }
 
                 pos = pos + n_acc;
                 rounds = rounds + 1;
@@ -1779,6 +2066,7 @@ fn run_inkling2_gpu(
                 anchor = next_anchor;
             }
             let dec_ms = (clock_ns() - t_dec0) / 1000000;
+            if placer.pending { placer.pending = false; if vk_dma_swap_wait() != 0 { return ink2_gpu_lost(); } }
 
             if serve_port > 0 {
                 srv_finish_chat(eng, srv_ctx, srv, hit_eos, prompt.len, gen_toks.len, gen_toks.len, pf_ms as f64, dec_ms as f64);
@@ -1795,18 +2083,18 @@ fn run_inkling2_gpu(
                 let avg_a = if rounds > 0 { (total_acc as f64) / (rounds as f64) } else { 0.0 };
                 let r_f = if rounds > 0 { rounds as f64 } else { 1.0 };
                 var sm: u8[>..] = [];
-                format(sm, "GPU Inkling-2 + DFlash-2: ", prompt.len, " prompt tok (", pf_ms, " ms), ", gen_toks.len, " gen tok in ", dec_ms, " ms (", tps, " tok/s, avg ", avg_a, " tok/round; draft=", (sum_draft_ns / 1.0e6 / r_f), " ms, verify=", (sum_ver_ns / 1.0e6 / r_f), " ms, commit=", (sum_cmt_ns / 1.0e6 / r_f), " ms)");
+                format(sm, "GPU Inkling-2 + DFlash-2: ", prompt.len, " prompt tok (", pf_ms, " ms), ", gen_toks.len, " gen tok in ", dec_ms, " ms (", tps, " tok/s, avg ", avg_a, " tok/round of ", (sum_rows as f64) / (if rounds > 0 { rounds as f64 } else { 1.0 }), " checked, ", (placer.ram_reads as f64) / (if rounds > 0 { rounds as f64 } else { 1.0 }), " RAM reads, ", placer.swaps, " expert swaps; draft=", (sum_draft_ns / 1.0e6 / r_f), " ms, verify=", (sum_ver_ns / 1.0e6 / r_f), " ms, commit=", (sum_cmt_ns / 1.0e6 / r_f), " ms)");
                 print(sm);
                 if do_profile {
                     let t_pq = bsl_bench_pipe(p8_pq_l[6], 1638, 1, 1, 5);
-                    let t_gu_v = bsl_bench_pipe(p8_moe_gu[6], 288, 64, if use_fp4_cu { 2 } else { 1 }, 5);
-                    let t_dn_v = bsl_bench_pipe(p8_moe_dn[6], 576, 64, 1, 5);
-                    let t_gu_p = bsl_bench_pipe(p8_moe_gu[0], 288, 64, if use_fp4_cu { 2 } else { 1 }, 5);
-                    let t_dn_p = bsl_bench_pipe(p8_moe_dn[0], 576, 64, 1, 5);
-                    let t_rt   = bsl_bench_pipe(p8_router[6], 32, 1, 1, 5);
-                    let t_ap   = bsl_bench_pipe(prof_ap, 8, 1, 1, 5);
-                    let t_ad   = bsl_bench_pipe(prof_ad, 24, 8, 1, 5);
-                    let t_pc   = bsl_bench_pipe(prof_pc, 9, 1, 1, 5);
+                    let t_gu_v = bsl_bench_pipe(p8_moe_gu[6], if use_fp4_cu { 36 } else { 288 }, 64, if use_fp4_cu { 2 } else { 1 }, 5);
+                    let t_dn_v = bsl_bench_pipe(p8_moe_dn[6], if use_fp4_cu { 72 } else { 576 }, 64, 1, 5);
+                    let t_gu_p = bsl_bench_pipe(p8_moe_gu[0], if use_fp4_cu { 36 } else { 288 }, 64, if use_fp4_cu { 2 } else { 1 }, 5);
+                    let t_dn_p = bsl_bench_pipe(p8_moe_dn[0], if use_fp4_cu { 72 } else { 576 }, 64, 1, 5);
+                    let t_rt   = bsl_bench_pipe(p8_router[6], 128, 1, 1, 5);
+                    let t_ap   = bsl_bench_pipe(prof_ap, 8, 8, 1, 5);
+                    let t_ad   = bsl_bench_pipe(prof_at, 8, b8_full_chunks as u32, 1, 5) + bsl_bench_pipe(prof_ad, 24, 8, 1, 5);
+                    let t_pc   = bsl_bench_pipe(prof_pc, 9, 8, 1, 5);
                     let t_qmd  = bsl_bench_pipe(p8_qmd, 2304, 1, 1, 5);
                     let t_lmh  = bsl_bench_pipe(p8_lmh, ((V + 3) / 4) as u32, 1, 1, 5);
                     var pm: u8[>..] = [];
@@ -2210,6 +2498,14 @@ fn run_inkling2_gpu(
 
     let load_ms = (clock_ns() - t_start) / 1000000;
     var lm_msg: u8[>..] = [];
+    if goose_has_tokens_file() != 0 {
+        print("llama.goose [inkling2]: --tokens-file needs --dflash auto");
+        vk_shutdown(); return 1;
+    }
+    if vk_failed() != 0 {
+        print("llama.goose [inkling2]: GPU setup failed, most likely for lack of GPU memory. Close other GPU programs or lower --max-seq.");
+        vk_shutdown(); return 1;
+    }
     format(lm_msg, "llama.goose [inkling2]: loaded in ", load_ms, " ms (24L/48V, NVFP4 ", n_hot, "/", total_exp, " VRAM experts, max_seq=", max_seq, ")");
     print(lm_msg);
 
@@ -2242,7 +2538,7 @@ fn run_inkling2_gpu(
             if !srv_next_chat(eng, srv_ctx, srv, srv_msgs, srv_req_max) { break; }
             // Inkling 2 chat template: <|message_system|><|content_text|>Thinking effort level: 0<|end_message|>
             prompt.push(200002); prompt.push(200004);
-            bsl_encode_prompt_idx(tok_idx, "Thinking effort level: 0", prompt);
+            bpe_encode(bpe, "Thinking effort level: 0", prompt);
             prompt.push(200010);
             for mi in 0..srv_msgs.roles.len {
                 let r = srv_msgs.roles[mi];
@@ -2253,7 +2549,7 @@ fn run_inkling2_gpu(
                 else if r == 2 { prompt.push(200001); }
                 else { prompt.push(200003); }
                 prompt.push(200004);
-                bsl_encode_prompt_idx(tok_idx, srv_msgs.text[mo..(mo + ml)], prompt);
+                bpe_encode(bpe, srv_msgs.text[mo..(mo + ml)], prompt);
                 prompt.push(200010);
             }
             prompt.push(200001); prompt.push(200004);
@@ -2261,13 +2557,13 @@ fn run_inkling2_gpu(
             n_gen = srv_req_max;
         } else {
             prompt.push(200002); prompt.push(200004);
-            bsl_encode_prompt_idx(tok_idx, "Thinking effort level: 0", prompt);
+            bpe_encode(bpe, "Thinking effort level: 0", prompt);
             prompt.push(200010);
             prompt.push(200000); prompt.push(200004);
             if has_prompt {
-                bsl_encode_prompt_idx(tok_idx, user_prompt, prompt);
+                bpe_encode(bpe, user_prompt, prompt);
             } else {
-                bsl_encode_prompt_idx(tok_idx, "Explain how gravity works in two sentences.", prompt);
+                bpe_encode(bpe, "Explain how gravity works in two sentences.", prompt);
             }
             prompt.push(200010);
             prompt.push(200001); prompt.push(200004);
@@ -2286,6 +2582,7 @@ fn run_inkling2_gpu(
             pos = pos + 1;
         }
         vk_download_u32(b_out_tok, tok_out);
+        gpu_stop_if_failed(false);
         next_tok = tok_out[0];
         let pf_ms = (clock_ns() - t_pf0) / 1000000;
 
@@ -2311,6 +2608,7 @@ fn run_inkling2_gpu(
             vk_cmd_select(0);
             let _ = vk_cmd_resubmit_timed();
             vk_download_u32(b_out_tok, tok_out);
+            gpu_stop_if_failed(false);
             next_tok = tok_out[0];
             pos = pos + 1;
             if next_tok == 200006 || next_tok == 200010 || next_tok == 199999 {

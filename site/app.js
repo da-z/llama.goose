@@ -23,8 +23,8 @@
   const CMDS = {
     install: [
       "# Linux x86_64 (also available for Windows x86_64 on GitHub Releases)",
-      "curl -fsSLO https://github.com/da-z/llama.goose/releases/latest/download/llama-goose-v0.2.0-linux-x86_64.tar.gz",
-      "tar -xzf llama-goose-v0.2.0-linux-x86_64.tar.gz",
+      "curl -fsSLO https://github.com/da-z/llama.goose/releases/latest/download/llama-goose-v0.3.0-linux-x86_64.tar.gz",
+      "tar -xzf llama-goose-v0.3.0-linux-x86_64.tar.gz",
       "install -Dm755 llama-goose ~/.local/bin/llama-goose",
     ].join("\n"),
     models: [
@@ -39,7 +39,7 @@
       "hf download LoyalAI/Loyal-Puli-1.5-30B-GGUF Loyal-Puli-1.5-30B-TQ1_G.gguf --local-dir ./models",
     ].join("\n"),
     run: "llama-goose --model ./models/Loyal-Puli-1.5-30B-TQ1_G.gguf --gpu --prompt \"Explain how gravity works in two sentences.\"",
-    serve: "llama-goose --serve --port 8091 --model ./models/Qwen4-35B-A3B-NVFP4.basalt --dflash --route-prior 0.8 --max-seq 32768",
+    serve: "llama-goose --serve --port 8091 --model ./models/Qwen4-35B-A3B-NVFP4.basalt --dflash --max-seq 32768",
     ui: "llama-goose --ui --port 8093 --state ~/.local/share/llama-goose/state.json",
   };
 
@@ -113,12 +113,12 @@
           <div class="mock-kpis">
             <div class="mock-kpi">
               <div class="mock-kpi-k">DECODE</div>
-              <div class="mock-kpi-v">295.6</div>
+              <div class="mock-kpi-v">318.4</div>
               <div class="mock-kpi-s">tok/s · DFlash-2</div>
             </div>
             <div class="mock-kpi">
               <div class="mock-kpi-k">PREFILL</div>
-              <div class="mock-kpi-v">6,070</div>
+              <div class="mock-kpi-v">24,300</div>
               <div class="mock-kpi-s">tok/s · TTFT 71.8 ms</div>
             </div>
             <div class="mock-kpi">
@@ -166,41 +166,37 @@
       id: "qwen4",
       label: "Qwen4 35B-A3B",
       title: "Qwen4 35B-A3B (.basalt NVFP4) on RTX 5080 (16 GB) + Ryzen 7 9800X3D",
-      subtitle: "Tokens per second (higher is better). Same GPU and host RAM; highlighted values mark the fastest result in each column.",
-      cols: ["Engine", "Backend / Mode", "Prefill (tok/s)", "Decode (tok/s)"],
+      subtitle: "Tokens per second (higher is better). Same PC, model file, and prompts, with exact expert routing. Highlighted values mark the fastest result in each column.",
+      cols: ["Engine", "Backend", "Conversation", "Structured", "Prose", "16K prompt", "32K prompt"],
       rows: [
-        { ours: false, cells: ["basalt", "CUDA + DFlash-2 (local basalt-bench, 32K pp / community-1 avg)", 22098, 513.8] },
-        { ours: false, cells: ["basalt", "CUDA + MTP (local basalt-bench, 32K pp / conv)", 20331, 349.0] },
-        { ours: true,  cells: ["llama.goose", "Vulkan + DFlash-2 (497-tok pp / quicksort, route-prior 0.8)", 6070, 295.6] },
-        { ours: true,  cells: ["llama.goose", "Vulkan + MTP (32K ctx, Q8_0 KV)", 229, 273.7] },
-        { ours: true,  cells: ["llama.goose", "Vulkan + DFlash-2 (497-tok pp / quicksort, exact Top-8)", 4745, 198.1] },
-        { ours: true,  cells: ["llama.goose", "CUDA PTX + OMMA FP4 + DFlash-2 (8K ctx, quicksort, route-prior 0.8)", 165, 190.3] },
+        { ours: false, cells: ["Basalt v0.12.0", "CUDA + DFlash-2", 375, 802, 312, 20700, 19900] },
+        { ours: true,  cells: ["llama.goose v0.3.0", "CUDA + DFlash-2", 318, 604, 267, 24300, 24300] },
       ],
-      foot: "Measured on one local RTX 5080 (16 GB) + Ryzen 7 9800X3D with PCIe 5.0 expert streaming. Basalt CUDA DFlash-2 local basalt-bench: 12,362 (16K) / 22,098 (32K) prefill; 389 conv, 308 prose, 796 struct (513.8 community-1 avg). On Qwen4 35B-A3B, Vulkan is currently faster than CUDA on 16 GB cards because Vulkan caches host-mapped PCIe cold experts in GPU L2.",
+      foot: "Medians of three runs on January 2, 2027. Basalt generates text faster; llama.goose reads long prompts faster. Basalt keeps some weights at higher precision than llama.goose does. See the README for details.",
     },
     {
       id: "inkling2",
       label: "Inkling 2 Mini",
-      title: "Inkling 2 Mini (.basalt NVFP4, 24L/48V looping + DFlash-2) on RTX 5080 (16 GB)",
-      subtitle: "Tokens per second (higher is better). 32K context, 2,592/3,072 experts in VRAM, identical quicksort prompt.",
-      cols: ["Engine", "Backend / Mode", "Decode (tok/s)"],
+      title: "Inkling 2 Mini (.basalt NVFP4) on RTX 5080 (16 GB) + Ryzen 7 9800X3D",
+      subtitle: "Tokens per second while generating (higher is better). Same PC, model file, and prompts.",
+      cols: ["Engine", "Backend", "Conversation", "Structured", "Prose"],
       rows: [
-        { ours: true, cells: ["llama.goose", "CUDA PTX + Graphs + Blackwell FP4 (32K ctx, DFlash-2)", 159.7] },
-        { ours: true, cells: ["llama.goose", "Vulkan 1.4 (32K ctx, DFlash-2)", 108.6] },
+        { ours: false, cells: ["Basalt v0.12.0", "CUDA + DFlash-2", 221, 445, 187] },
+        { ours: true,  cells: ["llama.goose v0.3.0", "CUDA + DFlash-2", 189, 348, 148] },
       ],
-      foot: "Single portable binary compiled from one .goose shader source. Native CUDA PTX + Parallel CUDA Graph DAG + sm_120a FP4 delivers 1.47x speedup over Vulkan 1.4 on Inkling 2 Mini.",
+      foot: "Medians of two runs on January 2, 2027. Basalt also reads Inkling 2 Mini prompts much faster: about 10,000 tok/s against about 500 tok/s.",
     },
     {
-      id: "pups",
-      label: "Pack of Pups 35B",
-      title: "Pack of Pups 35B-A3B (PTQ1_S, 1.58-bit) on RTX 5080 (16 GB)",
-      subtitle: "Tokens per second (higher is better). Identical GGUF file, identical RTX 5080 GPU, B=1 greedy decode.",
+      id: "llama",
+      label: "Llama 3.2 1B",
+      title: "Llama 3.2 1B Instruct (Q4_0) on RTX 5080 (16 GB)",
+      subtitle: "Tokens per second while generating 128 tokens (higher is better). Same GGUF file for both engines.",
       cols: ["Engine", "Backend", "Decode (tok/s)"],
       rows: [
-        { ours: false, cells: ["PrismML llama.cpp", "CUDA · B=1", 110.9] },
-        { ours: true,  cells: ["llama.goose", "Vulkan · B=1 (FP16 KV)", 109.0] },
+        { ours: false, cells: ["llama.cpp (PrismML b12397)", "CUDA", 712.4] },
+        { ours: true,  cells: ["llama.goose v0.3.0", "CUDA", 734.5] },
       ],
-      foot: "13.3 GB VRAM on one RTX 5080 (16 GB). Portable Vulkan 1.4 matches native CUDA within 1.7%.",
+      foot: "Medians of three runs on January 2, 2027. On the much smaller SmolLM2 135M, llama.cpp is ahead at 1,229 tok/s against 1,150.",
     },
     {
       id: "puli",

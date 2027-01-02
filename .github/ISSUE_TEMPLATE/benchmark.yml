@@ -13,7 +13,7 @@ body:
         llama-goose bench --community --model /path/to/model.basalt --max-seq 8192
 
         # With DFlash-2 or MTP-4 (when applicable):
-        llama-goose bench --community --model /path/to/model.basalt --dflash /path/to/model.basalt --route-prior 0.8 --max-seq 16384
+        llama-goose bench --community --model /path/to/model.basalt --dflash /path/to/model.basalt --max-seq 16384
 
         # CPU-only:
         llama-goose bench --community --cpu --model /path/to/model.gguf
@@ -45,4 +45,4 @@ body:
     id: notes
     attributes:
       label: Extra Notes (optional)
-      description: Any flags used (`--route-prior`, `--cpu-moe`, power limit, etc.) or full Markdown table.
+      description: "Any flags used (`--cpu-moe`, power limit, etc.). Leave `--route-prior` off, as it trades accuracy for speed. You can also paste the full Markdown table."

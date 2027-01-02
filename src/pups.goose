@@ -9,10 +9,11 @@ import os;
 import math;
 import gguf;
 import file_io;
+import gpu_check;
 import qwen_df2;
 import server;
 import honk from "da-z/honk@v0.4.1";
-import vk_compute from "da-z/goose-gpu@v0.2.0";
+import vk_compute from "da-z/goose-gpu@v0.3.0";
 import pups_shaders from "../gpu/pups";
 import pups_b8_shaders from "../gpu/pups_b8";
 import qwen_df2_shaders from "../gpu/qwen_df2";
@@ -372,11 +373,11 @@ fn run_pups_gpu(
 ) {
     let t0 = clock_ns();
     let fd = goose_file_open(model_path);
-    if fd < 0 { print("llama.goose [pups]: failed to open GGUF"); return; }
+    if fd < 0 { print("llama.goose [pups]: failed to open GGUF"); goose_exit_failure(); }
     if vk_init() != 0 {
         goose_file_close(fd);
         print("llama.goose [pups]: vk_init failed");
-        return;
+        goose_exit_failure();
     }
     vk_print_device();
 
@@ -455,7 +456,7 @@ fn run_pups_gpu(
     if b_wg_q2 < 0 || b_wu_q2 < 0 || b_wd_q2 < 0 || b_lm_q < 0 {
         goose_file_close(fd);
         print("llama.goose [pups]: VRAM allocation failed (needs ~13.3 GB VRAM)");
-        return;
+        goose_exit_failure();
     }
 
     // 2. Stream all 40 layers from GGUF to VRAM (~300 MB scratch RAM, 16 CPU threads!)
@@ -681,12 +682,14 @@ fn run_pups_gpu(
 
     // Optional: Load 5-layer DFlash-2 drafter (294 MB VRAM, B=8) directly from `.basalt`!
     var df = QwenDf2 {
-        ok: false, has_selector: false, sel_fd: -1, vocab_size: 0, pred_cb_off: 0, succ_cb_off: 0,
+        ok: false, has_selector: false, use_dvocab: false, sel_fd: -1, vocab_size: 0, pred_cb_off: 0, succ_cb_off: 0,
+        n_dv_base: 0, n_dv_cap: 0, n_dv_cur: 0, b_dvocab: -1, b_dv_cfg: -1,
         b_tfeat: -1, b_df_x: -1, b_dyn_inj: -1, b_dyn_drf: -1, b_df_toks: -1,
         b_top16_val: -1, b_top16_idx: -1, b_sel_gate: -1, b_k_cache: -1, b_v_cache: -1,
         b_fc_q: -1, b_fc_s: -1, b_norms: -1, b_kn: -1, b_k_q: -1, b_k_s: -1,
         b_v_q: -1, b_v_s: -1, b_cossin: -1, max_seq: 0,
-        bf16_lut: [], pred_cb: [], succ_cb: []
+        bf16_lut: [], pred_cb: [], succ_cb: [],
+        dvocab_ids: [], in_dv_base: [], in_dv_cur: [], ctx_toks: []
     };
     if has_dflash {
         if !qdf2_init_from_basalt(dflash_path, V, max_seq, b_lm_q, b_lm_s, false, df) {
@@ -1145,10 +1148,11 @@ fn run_pups_gpu(
             if df.sel_fd >= 0 { goose_file_close(df.sel_fd); }
             goose_file_close(fd);
             vk_shutdown();
-            return;
+            goose_exit_failure();
         }
     }
 
+    gpu_stop_if_failed(true);
     loop {
     if serve_port > 0 {
         if !srv_next_chat(eng, srv_ctx, srv, srv_msgs, srv_req_max) { break; }
@@ -1211,6 +1215,7 @@ fn run_pups_gpu(
         pos = pos + 1;
     }
     vk_download_u32(b_out_tok, out_tok_box);
+    gpu_stop_if_failed(false);
     var next_tok = out_tok_box[0];
     let pf_ms = ((clock_ns() - t_pf0) as f64) / 1.0e6;
 
@@ -1272,6 +1277,7 @@ fn run_pups_gpu(
             vk_cmd_select(3);
             gpu_ms = gpu_ms + (vk_cmd_resubmit_timed() as f64) / 1.0e6;
             vk_download_u32(b8_ver_toks, ver_toks);
+            gpu_stop_if_failed(false);
 
             // 4. Lossless greedy acceptance
             var n_acc: i64 = 1;
@@ -1323,6 +1329,7 @@ fn run_pups_gpu(
             vk_upload_u32(b_pos_buf, [pos, pos + 1]);
             gpu_ms = gpu_ms + (vk_cmd_resubmit_timed() as f64) / 1.0e6;
             vk_download_u32(b_out_tok, out_tok_box);
+            gpu_stop_if_failed(false);
             hist.push(next_tok);
             next_tok = out_tok_box[0];
             gen_toks.push(next_tok);

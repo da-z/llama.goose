@@ -5,13 +5,15 @@
 // uploads, keeping host scratch RAM under ~40 MB.
 
 import std;
+import gpu_check;
+import file_io;
 import os;
 import math;
 import gguf;
 import dflash2;
 import honk from "da-z/honk@v0.4.1";
 import server;
-import vk_compute from "da-z/goose-gpu@v0.2.0";
+import vk_compute from "da-z/goose-gpu@v0.3.0";
 import puli_shaders from "../gpu/puli";
 
 fn puli_pipe_tq1g(B: i64) -> i64 {
@@ -271,7 +273,7 @@ fn run_puli_gpu(
     let t0 = clock_ns();
     if vk_init() != 0 {
         print("llama.goose: vk_init failed");
-        return;
+        goose_exit_failure();
     }
     vk_print_device();
 
@@ -289,13 +291,13 @@ fn run_puli_gpu(
 
     if d_h != 128 || (C % 512) != 0 || (n_q % 512) != 0 || (H_ff % 512) != 0 || (kv_dim % 2) != 0 {
         print("llama.goose [Puli 1.5]: unsupported dimensions (requires d_h=128 and C/n_q/H_ff multiples of 512)");
-        return;
+        goose_exit_failure();
     }
     let tid_q0 = gguf_find_tensor(raw, gm, "blk.0.attn_q.weight");
     let tid_q0_in = gguf_find_tensor(raw, gm, "blk.0.attn_q.in_scale");
     if tid_q0 < 0 || tid_q0_in < 0 || gm.tensors[tid_q0].ggml_type != 144 {
         print("llama.goose [Puli 1.5]: only rotated TQ1_G (ggml_type=144) muse-glimmer GGUFs are supported");
-        return;
+        goose_exit_failure();
     }
 
     let h_c = C / 128;
@@ -361,7 +363,7 @@ fn run_puli_gpu(
 
     if b_emb_q4 < 0 || b_out_q4 < 0 || b_wq_q2 < 0 || b_wg_q2 < 0 || b_wo_q2 < 0 || b_fg_q2 < 0 || b_fu_q2 < 0 || b_fd_q2 < 0 || b_fd_out < 0 {
         print("llama.goose [Puli 1.5]: Vulkan VRAM allocation failed (~9.0 GB VRAM required)");
-        return;
+        goose_exit_failure();
     }
 
     // Precompute 256-entry FP16 scale LUT: exp2((s - 128) / 24)
@@ -455,12 +457,12 @@ fn run_puli_gpu(
     var n_gen = n_gen_in;
     if prompt.len + 16 > max_seq {
         print("llama.goose [Puli 1.5]: prompt exceeds max_seq");
-        return;
+        goose_exit_failure();
     }
     if prompt.len + n_gen + 8 >= max_seq { n_gen = max_seq - prompt.len - 8; }
     if n_gen <= 0 {
         print("llama.goose [Puli 1.5]: n_gen must be positive");
-        return;
+        goose_exit_failure();
     }
     var pmsg: u8[>..] = [];
     format(pmsg, "llama.goose [Puli 1.5]: encoded prompt (", prompt.len, " tokens, merges=", gm.merge_off.len, ")");
@@ -498,7 +500,7 @@ fn run_puli_gpu(
     let b_gen_ids = if has_dflash { vk_buf_create_host(B * gen_stride * 4) } else { vk_buf_create(B * gen_stride * 4) };
     if b_k_cache < 0 || b_v_cache < 0 || b_logits < 0 || b_gen_ids < 0 {
         print("llama.goose [Puli 1.5]: Vulkan activation/KV allocation failed");
-        return;
+        goose_exit_failure();
     }
 
     // 4. Build pipelines
@@ -761,6 +763,7 @@ fn run_puli_gpu(
             pos = pos + 1;
         }
         vk_download_u32(b_gen_ids, ver_ids);
+        gpu_stop_if_failed(false);
 
         var out_toks: u32[>..] = [];
         out_toks.push(ver_ids[0]);
@@ -837,7 +840,7 @@ fn run_puli_gpu(
                 n_params: 0, handler_id: -1
             };
             var srv = OpenAIServerState { model_id: [], is_stream: false, full_out: [], utf8_buf: [], stream_alive: true, has_tools: false, tc_state: 0, tc_buf: [], tc_count: 0, tc_json: [] };
-            if !srv_start(eng, srv, serve_port, "loyal-puli-1.5-30b", "Puli 1.5 + DFlash-2") { return; }
+            if !srv_start(eng, srv, serve_port, "loyal-puli-1.5-30b", "Puli 1.5 + DFlash-2") { goose_exit_failure(); }
 
             var srv_msgs = ChatMessages { roles: [], offs: [], lens: [], text: [] };
             var full_prompt: u8[>..] = [];
@@ -969,6 +972,7 @@ fn run_puli_gpu(
                 vk_cmd_resubmit_timed();
                 s_pos = s_pos + 1;
                 vk_download_u32(b_gen_ids, ver_ids);
+                gpu_stop_if_failed(false);
                 let t_pf1 = clock_ns();
                 let prefill_ms = ((t_pf1 - t_pf0) as f64) / 1.0e6;
 
@@ -1012,6 +1016,7 @@ fn run_puli_gpu(
                     vk_cmd_select(2);
                     vk_cmd_resubmit_timed();
                     vk_download_u32(b_gen_ids, ver_ids);
+                    gpu_stop_if_failed(false);
 
                     var n_acc: i64 = 1;
                     for k in 0..(B - 1) {
@@ -1089,6 +1094,7 @@ fn run_puli_gpu(
             vk_cmd_select(2);
             verify_gpu_ms = verify_gpu_ms + vk_cmd_resubmit_timed();
             vk_download_u32(b_gen_ids, ver_ids);
+            gpu_stop_if_failed(false);
 
             // C. Lossless greedy acceptance check
             var n_acc: i64 = 1;
@@ -1222,6 +1228,7 @@ fn run_puli_gpu(
         pos = pos + 1;
     }
     vk_download_u32(b_gen_ids, gen_ids);
+    gpu_stop_if_failed(false);
     for b in 0..B { tok_in[b] = gen_ids[b * gen_stride]; }
 
     // 7. Timed autoregressive decode
@@ -1270,6 +1277,7 @@ fn run_puli_gpu(
         gpu_ns = gpu_ns + vk_cmd_resubmit_timed();
     }
     vk_download_u32(b_gen_ids, gen_ids);
+    gpu_stop_if_failed(false);
     let wall_ms = (clock_ns() - t_gen0) / 1000000.0;
     let gpu_ms = gpu_ns / 1000000.0;
     let total_toks = B * timed_toks;

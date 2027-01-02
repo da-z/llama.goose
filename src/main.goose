@@ -10,11 +10,13 @@ import std;
 import os;
 import math;
 import file_io;
+import gpu_check;
 import cpu_vnni;
 import gguf;
 import safetensors;
 import basalt_fmt;
 import basalt;
+import basalt_pf_cu;
 import inkling2;
 import qwen_df2;
 import qwen_mtp;
@@ -26,7 +28,7 @@ import router;
 import bench_cmd;
 import honk from "da-z/honk@v0.4.1";
 import llama_core from "../core";
-import vk_compute from "da-z/goose-gpu@v0.2.0";
+import vk_compute from "da-z/goose-gpu@v0.3.0";
 import llama_shaders from "../gpu";
 import llama_ptx from "../gpu/llama_ptx";
 import llama_hip from "../gpu/llama_hip";
@@ -43,6 +45,10 @@ import pups_ptx from "../gpu/pups_ptx";
 import pups_b8_ptx from "../gpu/pups_b8_ptx";
 import basalt_ptx from "../gpu/basalt_ptx";
 import basalt_fp4_ptx from "../gpu/basalt_fp4_ptx";
+import basalt_cu_pf_ptx from "../gpu/basalt_cu_pf_ptx";
+import basalt_cu_ix_ptx from "../gpu/basalt_cu_ix_ptx";
+import qwen_df2_cu_ptx from "../gpu/qwen_df2_cu_ptx";
+import basalt_cu_b8_ptx from "../gpu/basalt_cu_b8_ptx";
 import qwen_df2_ptx from "../gpu/qwen_df2_ptx";
 import qwen_mtp_ptx from "../gpu/qwen_mtp_ptx";
 import dflash2_ptx from "../gpu/dflash2_ptx";
@@ -50,7 +56,7 @@ import pups_b8_shaders from "../gpu/pups_b8";
 import qwen_df2_shaders from "../gpu/qwen_df2";
 import qwen_mtp_shaders from "../gpu/qwen_mtp";
 import basalt_shaders from "../gpu/basalt";
-import tensor from "da-z/goose-tensor@v0.2.0";
+import tensor from "da-z/goose-tensor@v0.3.0";
 import inkling2_ptx from "../gpu/inkling2_ptx";
 import inkling2_b8_ptx from "../gpu/inkling2_b8_ptx";
 import ink2_df2_ptx from "../gpu/ink2_df2_ptx";
@@ -683,7 +689,7 @@ fn run_gpu_backend(
 ) {
     if vk_init_cuda() != 0 {
         print("llama.goose: vk_init failed");
-        return;
+        goose_exit_failure();
     }
     vk_print_device();
 
@@ -755,7 +761,7 @@ fn run_gpu_backend(
     if b_k_cache < 0 || b_v_cache < 0 || b_sk_part < 0 {
         print("llama.goose: VRAM allocation failed for KV cache (try lower --max-seq)");
         vk_shutdown();
-        return;
+        goose_exit_failure();
     }
     let b_eps = vk_buf_create(4); vk_upload_f32(b_eps, [w.eps]);
 
@@ -1011,9 +1017,9 @@ fn run_gpu_backend(
 
         if has_coop_pf {
             if qkv_native_all || qkv_native_split {
-                p_pf_qkv[l] = vk_pipe_create(SHADER_LLAMA_GEMM_Q4K_COOP, 5, 1);
+                p_pf_qkv[l] = vk_pipe_try_create(SHADER_LLAMA_GEMM_Q4K_COOP, 5, 1);
             } else {
-                p_pf_qkv[l] = vk_pipe_create(SHADER_LLAMA_GEMM_Q4_COOP, 6, 1);
+                p_pf_qkv[l] = vk_pipe_try_create(SHADER_LLAMA_GEMM_Q4_COOP, 6, 1);
             }
             if p_pf_qkv[l] < 0 {
                 has_coop_pf = false;
@@ -1269,6 +1275,7 @@ fn run_gpu_backend(
     for _ in 0..48 {
         vk_cmd_resubmit_timed();
     }
+    gpu_stop_if_failed(true);
 
     if serve_port > 0 {
         var eng = HonkEngine { srv_fd: -1, port: 0, tasks: [], active_conns: 0, served: 0, mw_logger: false, mw_sec_headers: false };
@@ -1281,7 +1288,7 @@ fn run_gpu_backend(
         var srv = OpenAIServerState { model_id: [], is_stream: false, full_out: [], utf8_buf: [], stream_alive: true, has_tools: false, tc_state: 0, tc_buf: [], tc_count: 0, tc_json: [] };
         let mid = if w.V >= 128000 { "llama-3.2-1b" } else { "smollm2-135m" };
         let srv_lbl = if n_native_q4k + n_native_q6k > 0 { "Q4_K/Q6_K GPU FP16-KV" } else { "Q4_0 GPU FP16-KV" };
-        if !srv_start(eng, srv, serve_port, mid, srv_lbl) { vk_shutdown(); return; }
+        if !srv_start(eng, srv, serve_port, mid, srv_lbl) { vk_shutdown(); goose_exit_failure(); }
 
         var srv_msgs = ChatMessages { roles: [], offs: [], lens: [], text: [] };
         var full_prompt: u8[>..] = [];
@@ -1397,6 +1404,7 @@ fn run_gpu_backend(
                 }
             }
             vk_download_u32(b_gen_ids, gen_ids);
+            gpu_stop_if_failed(false);
             let pf_ms = ((clock_ns() - t_pf0) as f64) / 1.0e6;
 
             var cur_tok: u32 = gen_ids[0];
@@ -1417,6 +1425,7 @@ fn run_gpu_backend(
                 if s_pos + 1 >= 512 { vk_cmd_select(1); } else { vk_cmd_select(0); }
                 vk_cmd_resubmit_timed();
                 vk_download_u32(b_gen_ids, gen_ids);
+                gpu_stop_if_failed(false);
                 cur_tok = gen_ids[0];
                 s_pos = s_pos + 1;
                 if (cur_tok as i64) == gm.eos_id || cur_tok == 0 { hit_eos = true; break; }
@@ -1504,6 +1513,7 @@ fn run_gpu_backend(
         }
     }
     vk_download_u32(b_gen_ids, gen_ids);
+    gpu_stop_if_failed(false);
     let pf_wall_ms = (clock_ns() - t_pf0) / 1000000.0;
     let first_tok: u32 = gen_ids[0];
 
@@ -1524,6 +1534,7 @@ fn run_gpu_backend(
         gpu_ns = gpu_ns + vk_cmd_resubmit_timed();
     }
     vk_download_u32(b_gen_ids, gen_ids);
+    gpu_stop_if_failed(false);
     let wall_ms = (clock_ns() - t_gen0) / 1000000.0;
     let gpu_ms = gpu_ns / 1000000.0;
     let tok_s = timed_toks * 1000.0 / wall_ms;
@@ -1666,7 +1677,7 @@ fn parse_f32_simple(s: const u8[:]) -> f32 {
 
 fn main() {
     var model_path: u8[>..] = [];
-    let def_path = "/tmp/llama-goose/models/smollm2-135m-q4_0.gguf";
+    let def_path = "models/smollm2-135m-q4_0.gguf";
     for i in 0..def_path.len { model_path.push(def_path[i]); }
     var user_prompt: u8[>..] = [];
     var has_prompt: bool = false;
@@ -1679,6 +1690,10 @@ fn main() {
     var route_tail_skip: f32 = 0.0;
     var cpu_moe_max_t: i64 = 0;
     var has_prof: bool = false;
+    // Diagnostic: feed the prompt tokens from --score-from on through the 8-token decode windows and write
+    // their logits to --score-out (Inkling 2 with its drafter)
+    var score_from: i64 = -1;
+    var score_out: u8[>..] = [];
     var use_cpu: bool = false;
     var do_profile: bool = false;
     var n_gen: i64 = 128;
@@ -1750,11 +1765,23 @@ fn main() {
             prof_path.resize(0, 0);
             arg(ai, prof_path);
             has_prof = true;
+        } else if str_eq(abuf, "--score-from") && ai + 1 < argc {
+            ai = ai + 1;
+            abuf.resize(0, 0);
+            arg(ai, abuf);
+            score_from = parse_i64(abuf);
+        } else if str_eq(abuf, "--score-out") && ai + 1 < argc {
+            ai = ai + 1;
+            score_out.resize(0, 0);
+            arg(ai, score_out);
         } else if str_eq(abuf, "--route-prior") && ai + 1 < argc {
             ai = ai + 1;
             abuf.resize(0, 0);
             arg(ai, abuf);
             route_prior = parse_f32_simple(abuf);
+            if route_prior != 0.0 {
+                print("llama.goose: warning: --route-prior changes which experts the model uses and lowers accuracy");
+            }
         } else if str_eq(abuf, "--route-tail-skip") && ai + 1 < argc {
             ai = ai + 1;
             abuf.resize(0, 0);
@@ -1771,6 +1798,14 @@ fn main() {
             user_prompt.resize(0, 0);
             arg(ai, user_prompt);
             has_prompt = true;
+        } else if str_eq(abuf, "--tokens-file") && ai + 1 < argc {
+            ai = ai + 1;
+            abuf.resize(0, 0);
+            arg(ai, abuf);
+            if goose_set_tokens_file(abuf) == 0 {
+                print("llama.goose: cannot read token ids from --tokens-file");
+                goose_exit_failure();
+            }
         } else if str_eq(abuf, "--n-gen") && ai + 1 < argc {
             ai = ai + 1;
             abuf.resize(0, 0);
@@ -1791,6 +1826,11 @@ fn main() {
             if parsed == 1 || parsed == 4 || parsed == 8 { batch_size = parsed; }
         }
         ai = ai + 1;
+    }
+
+    if score_out.len > 0 && goose_score_open(score_out, score_from) == 0 {
+        print("llama.goose: --score-out needs a writable file and --score-from of 1 or more");
+        goose_exit_failure();
     }
 
     if router_mode {
@@ -1841,7 +1881,7 @@ fn main() {
         } else {
             if try_fd >= 0 { goose_file_close(try_fd); }
             print("llama.goose: failed to open model file (GGUF, .basalt, or .safetensors)");
-            return;
+            goose_exit_failure();
         }
     }
     let hdr_cap: i64 = if fsize < 33554432 { fsize } else { 33554432 };
@@ -1851,23 +1891,27 @@ fn main() {
     if hdr_got < 64 {
         goose_file_close(peek_fd);
         print("llama.goose: failed to read model header");
-        return;
+        goose_exit_failure();
     }
     if basalt_is_magic(hdr) {
         goose_file_close(peek_fd);
         if basalt_is_inkling2(model_path) {
-            let _ = run_inkling2_gpu(model_path, user_prompt, has_prompt, n_gen, max_seq_arg, has_dflash, do_profile, serve_port, route_prior);
+            if run_inkling2_gpu(model_path, user_prompt, has_prompt, n_gen, max_seq_arg, has_dflash, do_profile, serve_port, route_prior, prof_path, has_prof) != 0 { goose_exit_failure(); }
             return;
         }
-        let _ = run_basalt_gpu(model_path, user_prompt, has_prompt, n_gen, max_seq_arg, has_dflash, use_mtp, mtp_th, prof_path, has_prof, do_profile, serve_port, route_prior, route_tail_skip, cpu_moe_max_t);
+        if run_basalt_gpu(model_path, user_prompt, has_prompt, n_gen, max_seq_arg, has_dflash, use_mtp, mtp_th, prof_path, has_prof, do_profile, serve_port, route_prior, route_tail_skip, cpu_moe_max_t) != 0 { goose_exit_failure(); }
         return;
+    }
+    if goose_has_tokens_file() != 0 {
+        print("llama.goose: --tokens-file works only with .basalt models");
+        goose_exit_failure();
     }
     let is_st = st_is_safetensors(hdr, fsize);
     goose_file_close(peek_fd);
     if !is_st && gguf_parse(hdr, gm) && gm.is_qwen4exp {
         if use_cpu {
             print("llama.goose [Pack of Pups]: qwen4exp PTQ1_S currently supports Vulkan GPU only (omit --cpu)");
-            return;
+            goose_exit_failure();
         }
         run_pups_gpu(model_path, hdr, gm, user_prompt, has_prompt, n_gen, max_seq_arg, do_profile, dflash_path, has_dflash, serve_port);
         return;
@@ -1876,7 +1920,7 @@ fn main() {
     var raw: u8[>..] = [];
     if !read_file(model_path, raw) || raw.len < 64 {
         print("llama.goose: failed to read model file");
-        return;
+        goose_exit_failure();
     }
     let file_mb = raw.len / 1048576;
 
@@ -1886,7 +1930,7 @@ fn main() {
     if is_st {
         if !st_parse(raw, sm) {
             print("llama.goose: invalid safetensors header");
-            return;
+            goose_exit_failure();
         }
         var dir: u8[>..] = [];
         st_parent_dir(model_path, dir);
@@ -1894,25 +1938,25 @@ fn main() {
         var cfg_raw: u8[>..] = [];
         if !read_file(cfg_path, cfg_raw) || !st_parse_config_json(cfg_raw, gm, st_cfg) {
             print("llama.goose: failed to read/parse sibling config.json for safetensors model");
-            return;
+            goose_exit_failure();
         }
         var tok_path: u8[>..] = []; format(tok_path, dir, "tokenizer.json");
         var tok_raw: u8[>..] = [];
         if !read_file(tok_path, tok_raw) || !st_parse_tokenizer_json(tok_raw, gm, tok_buf) {
             print("llama.goose: failed to read/parse sibling tokenizer.json for safetensors model");
-            return;
+            goose_exit_failure();
         }
     } else {
         if gm.n_tensors == 0 {
             if !gguf_parse(raw, gm) {
                 print("llama.goose: invalid GGUF v2/v3 header");
-                return;
+                goose_exit_failure();
             }
         }
         if gm.is_muse_glimmer {
             if use_cpu {
                 print("llama.goose [Puli 1.5]: muse-glimmer TQ1_G currently supports Vulkan GPU only (omit --cpu)");
-                return;
+                goose_exit_failure();
             }
             run_puli_gpu(raw, gm, user_prompt, has_prompt, n_gen, max_seq_arg, do_profile, batch_size, dflash_path, has_dflash, serve_port);
             return;
@@ -1933,7 +1977,7 @@ fn main() {
 
     if (C % 64) != 0 || (H_ff % 64) != 0 || (d_h != 64 && d_h != 128) {
         print("llama.goose: unsupported model dimensions (requires C%64==0, H_ff%64==0, d_h in {64, 128})");
-        return;
+        goose_exit_failure();
     }
 
     var f16_lut: f32[>..] = [];
@@ -1967,18 +2011,18 @@ fn main() {
         let q_group = st_cfg[1];
         let perm_rope = st_cfg[3] == 0;
         var st_ok = st_load_mat_to_q4(raw, sm, "model.embed_tokens", V, C, q_bits, q_group, false, d_h, bf16_lut, f16_lut, w.embed_q4, 0, w.embed_sc, 0);
-        if !st_ok { print("llama.goose: failed to load safetensors model.embed_tokens"); return; }
+        if !st_ok { print("llama.goose: failed to load safetensors model.embed_tokens"); goose_exit_failure(); }
         if st_cfg[2] == 0 && st_find_tensor(raw, sm, "lm_head.weight") >= 0 {
             w.out_q4.resize(V * q_words, 0); w.out_sc.resize(V * n_grps, 0.0);
             if !st_load_mat_to_q4(raw, sm, "lm_head", V, C, q_bits, q_group, false, d_h, bf16_lut, f16_lut, w.out_q4, 0, w.out_sc, 0) {
                 print("llama.goose: failed to load safetensors lm_head");
-                return;
+                goose_exit_failure();
             }
             w.has_out_w = true;
         }
         if !st_load_f32_1d(raw, sm, "model.norm.weight", w.norm_fin, 0, C, bf16_lut, f16_lut) {
             print("llama.goose: failed to load safetensors model.norm.weight");
-            return;
+            goose_exit_failure();
         }
         for l in 0..gm.n_layers {
             st_layer_name(nbuf, l, "input_layernorm.weight");
@@ -2013,7 +2057,7 @@ fn main() {
             var emsg: u8[>..] = [];
             format(emsg, "llama.goose: failed to load safetensors tensor: ", nbuf);
             print(emsg);
-            return;
+            goose_exit_failure();
         }
         // Replace raw contents with compact tok_buf for BPE encode/decode.
         raw.resize(tok_buf.len, 0);
@@ -2133,12 +2177,12 @@ fn main() {
 
     if prompt.len >= max_seq {
         print("llama.goose: prompt exceeds max_seq");
-        return;
+        goose_exit_failure();
     }
     let max_gen = max_seq - prompt.len - 8;
     if max_gen <= 0 {
         print("llama.goose: prompt too long for generation within max_seq");
-        return;
+        goose_exit_failure();
     }
     if n_gen > max_gen { n_gen = max_gen; }
 
