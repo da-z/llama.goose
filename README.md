@@ -1,7 +1,7 @@
 # llama.goose
 
 > [!WARNING]
-> **Experimental project:** `llama.goose` is under active development. APIs, file layouts, CLI flags, and behavior may change without notice. It is not intended for production use.
+> **Maintenance mode:** `llama.goose` gets bug fixes only, and no new features are planned. New work happens in [llama.rama](https://github.com/da-z/llama.rama), which so far supports fewer models, only Linux, and no GPUs other than those of NVIDIA. It is experimental and not intended for production use.
 
 A clean-room, AnTT-verified LLM inference engine written in pure [Goose](https://github.com/aardappel/goose), inspired by [llama.cpp](https://github.com/ggml-org/llama.cpp) and [basalt](https://github.com/jesdga95/basalt). It runs GGUF v2/v3, `.basalt` v2/v3 (NVFP4 + DFlash-2 / MTP), and Hugging Face `safetensors` (including MLX 4-bit and 8-bit) models on **CUDA (PTX + CUDA Graphs + Blackwell FP4)**, **ROCm/HIP (HIPRTC + HIP Graphs)**, **Vulkan 1.4**, **Apple Silicon Metal**, and **x86-64 SIMD CPUs** on Linux, Windows, and macOS — with no Python, C++, CUDA Toolkit, ROCm SDK, or hand-written GLSL dependencies.
 

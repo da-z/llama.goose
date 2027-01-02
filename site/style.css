@@ -219,6 +219,20 @@ code {
   color: var(--fg-muted);
 }
 
+.hero-note {
+  margin: 0 0 32px;
+  max-width: 660px;
+  padding: 10px 16px;
+  border-radius: 10px;
+  box-shadow: var(--el-card);
+  background: var(--surface);
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--fg-muted);
+}
+.hero-note strong { color: var(--fg); font-weight: 600; }
+.hero-note a { color: var(--fg); text-decoration: underline; }
+
 /* OpenCode-style Interactive Command Card */
 .cmd-card {
   width: 100%;
